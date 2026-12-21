@@ -6,7 +6,7 @@
 
 UCP is an open-source workspace for you and your AI agents. It combines searchable memory, a project inbox, and a live editor. You can pick up a conversation in a different tool, ask another agent to review the work, and see the result in your browser.
 
-[Download UCP](https://github.com/gekinthegame/Universal_Concierge_Plugin/releases/latest) · [Connect an AI tool](#connect-an-ai-tool) · [Try a handoff](#try-a-handoff) · [Build from source](#build-from-source)
+[Download UCP](https://github.com/gekinthegame/Universal_Concierge_Plugin/releases/latest) · [Screenshots](#screenshots) · [Connect an AI tool](#connect-an-ai-tool) · [Try a handoff](#try-a-handoff) · [Build from source](#build-from-source)
 
 ## One project across several AI tools
 
@@ -23,7 +23,19 @@ If you saved that session in UCP, Codex can look up the original discussion. The
 | **Homestead** | Explore a world you created in Studio and move resident characters around it. |
 | **Network** | Pair another computer with your private network and manage which records to share. |
 
-[See the Studio editor and preview](docs/screenshots/studio.jpg) · [Read how UCP found an earlier design decision in 31,760 records](docs/proof/HOT_RETRIEVAL_TESTIMONY.md)
+## Screenshots
+
+Select a screenshot to see it at full size.
+
+| **Homestead Office** | **Brain** |
+| :---: | :---: |
+| [![Agents at their desks in the GEK Education room, with project progress and a shared inbox](docs/screenshots/homestead-office.png)](docs/screenshots/homestead-office.png) | [![Connected AI tools, the selected local Gemma model, and the status of four residents](docs/screenshots/brain.png)](docs/screenshots/brain.png) |
+| Follow handoffs and see which requests need your attention. | Choose which tools save sessions and which model runs locally. |
+| **Memories** | **Studio** |
+| [![Search field above saved records grouped by month and day](docs/screenshots/memories.png)](docs/screenshots/memories.png) | [![The Studio file tree and HTML editor beside a live preview of the UCP website](docs/screenshots/studio-canvas.png)](docs/screenshots/studio-canvas.png) |
+| Search past sessions or browse by date. | Edit a page and see the result beside your code. |
+
+[See another Studio example](docs/screenshots/studio.jpg) · [Read how UCP found an earlier design decision in 31,760 records](docs/proof/HOT_RETRIEVAL_TESTIMONY.md)
 
 ## Install
 
