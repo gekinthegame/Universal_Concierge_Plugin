@@ -268,34 +268,25 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
-            ## Universal Concierge Plugin — v0.1.4 (evergreen · built from `${{ github.sha }}`)
+            ## Universal Concierge Plugin 0.1.4
 
-            A self-contained install: no separate `mem`, database, or cloud. Kubo/IPFS
-            is optional (only for publishing/the Sidekick). The app captures and
-            explores a harness's activity — it is inert without one.
+            Keep your project history on your computer and use it across AI tools. This release adds **Homestead Office** for project conversations and **residents** for work you can run with a local model.
 
-            ### 🖱️ Click to install (recommended)
-            **macOS** — download **`Universal-Concierge-macos.dmg`**, open it, drag
-            **Concierge → Applications**. First launch: **right-click → Open** (one
-            time — unsigned; or **System Settings → Privacy & Security → Open Anyway**).
+            - **Hand off work between agents.** Send a revision and a test request to another agent. Follow replies and see which decisions need you in Office.
+            - **Find earlier decisions.** Search captured sessions through a local index. Set a token budget for the context you send back to an AI client.
+            - **Run local helpers.** With a compatible model configured, residents can summarize project mail and condense long files. The model is a separate download.
+            - **Build in Studio.** Edit and preview websites, games, and animations alongside a connected agent. Choose when to publish.
 
-            **Windows** — download **`Universal-Concierge-windows-setup.exe`** and run
-            it (Start Menu + desktop icon). SmartScreen may warn (unsigned): click
-            **More info → Run anyway**.
+            ### Pick a download
 
-            Either way, clicking the **Concierge** icon starts the explorer and opens
-            it in your browser (Brave/Opera if installed).
+            | System | File | Open UCP |
+            | --- | --- | --- |
+            | Windows x64 | `Universal-Concierge-windows-setup.exe` | Run setup and open **Universal Concierge** from Start. |
+            | macOS, Apple silicon or Intel | `Universal-Concierge-macos.dmg` | Drag **Concierge** to Applications and open it. |
+            | Linux x64 | `concierge-plugin-linux-x64.tar.gz` | Extract it and run `./concierge-plugin gui` in the extracted folder. |
 
-            ### Command-line install (macOS / Linux)
-            ```sh
-            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh
-            ```
-            ### Windows (PowerShell)
-            ```powershell
-            irm https://github.com/${{ github.repository }}/releases/latest/download/install.ps1 | iex
-            ```
+            The interface opens in your browser. The archives include the plugin, kernel, and resident executables. Keep them together. For the terminal installers, see the [installation guide](https://github.com/${{ github.repository }}#install).
 
-            > **Unsigned (first cut).** Not yet code-signed/notarized — hence the
-            > one-time right-click → Open on macOS. (The `curl` script avoids the
-            > prompt because curl doesn't set quarantine.) Signed `.dmg` / `.msi`
-            > installers are a fast-follow once a Developer ID is in place.
+            The desktop installers are unsigned. Compare downloads with `SHASUMS256.txt`. Setup and first launch can register UCP with supported AI clients and enable write access. Review the client settings before using sensitive projects.
+
+            [Try a handoff](https://github.com/${{ github.repository }}#try-a-handoff) · [Source for this build](https://github.com/${{ github.repository }}/tree/${{ github.sha }})
