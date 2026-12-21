@@ -384,6 +384,9 @@ pub fn checkpoints_json(mem: &MemCli) -> CoreResult<String> {
 
 // ── /api/stats ───────────────────────────────────────────────────────────────
 
+/// Asked for every few seconds, so nothing here may walk the store: the counts come from
+/// the cache of `store_stats`. What an export of a root would hold, and its size, is in
+/// the egress plan (`block_count`, `byte_size`), made when somebody asks for one.
 pub fn stats_json_for_query(mem: &MemCli, query: &str, store_label: &str) -> CoreResult<String> {
     let params = parse_query(query);
     stats_json(mem, &params, store_label)
@@ -397,11 +400,6 @@ fn stats_json(
     let stats = mem.store_stats()?;
     let config = mem.config()?;
     let target = resolve_target(mem, params).ok();
-    let (car_blocks, car_size) = target
-        .as_ref()
-        .and_then(|root| mem.export_car_manifest(root).ok())
-        .map(|(cids, bytes)| (cids.len(), bytes))
-        .unwrap_or((0, 0));
     let receipts = mem.publish_receipts().unwrap_or_default();
     let publishing_ready = selected_backend_reachable(&config);
     let backends: Vec<_> = mem
@@ -439,8 +437,6 @@ fn stats_json(
         "reachable": stats.reachable,
         "orphans": stats.orphans,
         "tombstones": stats.tombstones,
-        "car_blocks": car_blocks,
-        "car_size": car_size,
         "root": target.map(|cid| cid.0),
         "backend": config.publishing.backend,
         "publishing_ready": publishing_ready,
@@ -1047,6 +1043,33 @@ mod tests {
     }
 
     #[test]
+    fn warm_stats_read_no_block_whatever_the_root() {
+        let (dir, mem) = store();
+        let root = put_named(&mem, "root", "stats are polled");
+        let checkpoint = mem.checkpoint("head", &root, None).expect("checkpoint");
+        mem.bind("latest", &checkpoint).expect("latest");
+        let queries = [
+            String::new(),
+            "name=root".to_string(),
+            format!("cid={}", root.0),
+            "cid=not-in-this-store".to_string(),
+        ];
+        let ask = |query: &String| stats_json_for_query(&mem, query, "store").expect("stats");
+        let before: Vec<String> = queries.iter().map(ask).collect();
+        assert!(before[0].contains(&checkpoint.0) && before[1].contains(&root.0));
+
+        // Spoil every block in place, which a count or a walk could not miss.
+        let blocks = std::fs::read_dir(dir.path().join(".concierge/blocks")).expect("blocks");
+        for block in blocks.flatten() {
+            std::fs::write(block.path(), b"spoiled").expect("spoil");
+        }
+        assert!(mem.export_car_manifest(&checkpoint).is_err());
+        for _ in 0..3 {
+            assert_eq!(queries.iter().map(ask).collect::<Vec<_>>(), before);
+        }
+    }
+
+    #[test]
     fn shared_phase3_handlers_render_store_data() {
         let (_dir, mem) = store();
         let root = put_named(&mem, "root", "kernel route parity");
@@ -1077,7 +1100,7 @@ mod tests {
 
         let stats = stats_json_for_query(&mem, "name=latest", "store").expect("stats");
         assert!(stats.contains("\"store\":\"store\""));
-        assert!(stats.contains("\"car_size\":"));
+        assert!(stats.contains("\"pin_status\":"));
 
         let hot_pins = hot_pins_json(&mem).expect("hot pins");
         assert_eq!(

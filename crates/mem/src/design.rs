@@ -435,15 +435,15 @@ fn ai_palette(line: &str) -> Option<(&'static Rule, String)> {
     static TO: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\bto-(?:purple|violet|indigo|blue|cyan|pink|fuchsia)-\d+\b").unwrap()
     });
-    if let Some(m) = TEXT.find(line) {
-        if HEADINGY.is_match(line) {
-            return Some((&AI_PALETTE, format!("{} on heading", m.as_str())));
-        }
+    if let Some(m) = TEXT.find(line)
+        && HEADINGY.is_match(line)
+    {
+        return Some((&AI_PALETTE, format!("{} on heading", m.as_str())));
     }
-    if let Some(m) = FROM.find(line) {
-        if TO.is_match(line) {
-            return Some((&AI_PALETTE, format!("{} gradient", m.as_str())));
-        }
+    if let Some(m) = FROM.find(line)
+        && TO.is_match(line)
+    {
+        return Some((&AI_PALETTE, format!("{} gradient", m.as_str())));
     }
     None
 }
@@ -514,10 +514,10 @@ fn broken_image(line: &str) -> Option<(&'static Rule, String)> {
         return Some((&BROKEN_IMAGE, truncate(m.as_str(), 100)));
     }
     // Lookahead-free port: an <img> tag with no `src=` at all.
-    if let Some(m) = ANY_IMG.find(line) {
-        if !HAS_SRC.is_match(m.as_str()) {
-            return Some((&BROKEN_IMAGE, truncate(m.as_str(), 100)));
-        }
+    if let Some(m) = ANY_IMG.find(line)
+        && !HAS_SRC.is_match(m.as_str())
+    {
+        return Some((&BROKEN_IMAGE, truncate(m.as_str(), 100)));
     }
     None
 }

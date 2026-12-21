@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CONCIERGE_AGENT=claude CONCIERGE_ROOM=coord/your-project CONCIERGE_BIN=/path/to/concierge-plugin CONCIERGE_WAKE_FOR=17000 CONCIERGE_WAKE_RENEW=1 python3 /path/to/UCP/adapters/mail-wake/wake.py rewake",
+            "asyncRewake": true,
+            "timeout": 21600
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CONCIERGE_AGENT=claude CONCIERGE_ROOM=coord/your-project CONCIERGE_BIN=/path/to/concierge-plugin CONCIERGE_WAKE_FOR=17000 CONCIERGE_WAKE_RENEW=1 python3 /path/to/UCP/adapters/mail-wake/wake.py rewake",
+            "asyncRewake": true,
+            "timeout": 21600
+          }
+        ]
+      }
+    ]
+  }
+}

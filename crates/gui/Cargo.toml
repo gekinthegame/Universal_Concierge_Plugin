@@ -28,6 +28,7 @@ concierge-adapter-cline = { path = "../adapter-cline" }
 concierge-adapter-cursor = { path = "../adapter-cursor" }
 concierge-adapter-opendevin = { path = "../adapter-opendevin" }
 concierge-adapter-copilot = { path = "../adapter-copilot" }
+concierge-adapter-claude-app = { path = "../adapter-claude-app" }
 tokio = { workspace = true }
 rand_core = { workspace = true }
 serde = { workspace = true }

@@ -1,147 +1,173 @@
-# Universal Concierge Plugin (UCP)
+# 🛎️ Universal Concierge Plugin (UCP)
 
-### *Soveriegn AI life*
+### *Your AI's memory — owned by you, not the AI company.*
 
-**Universal Concierge Plugin (UCP)** is a mountable, lightweight sidekick that provides any AI harness with a portable, content-addressed memory substrate. It organizes, ranks, and serves your entire agent history as a unified context layer, visualized through an interactive forkable knowledge graph. A small embedder model lives in the memory substrate and keeps your memory hot. Instead of conversations and memory being tied to one AI, you own the memory and can take it across platforms. The memory of all your agents in one unified layer via IPLD. Create websites, movies and games and one click publish and share your work in the studio. 
+Today your chats, your context, and everything an AI "knows" about you lives on
+someone else's servers. Switch tools and you start from zero.
 
-Built on **IPLD** and secured by **Private IPFS Swarms**, UCP turns transient agent traces into an enduring, sovereign knowledge base that you own, verify, create and can share without middlemen.
+**UCP flips that.** It's a small, lightweight app that gives any AI a memory you
+actually own. It collects everything your agents do, ranks it by what matters,
+and serves it back as one shared brain you can carry from tool to tool — and even
+explore as a living, glowing map of your own knowledge.
+
+> **TL;DR** — One portable memory for all your AIs. You own it, you can verify it,
+> you can take it anywhere, and you can build & publish websites, games, and
+> videos right from it. No middlemen.
 
 ---
 
 ## ⬇️ Install
 
-### 🖱️ Click to install
-From the [latest release](https://github.com/gekinthegame/Universal_Concierge_Plugin/releases/latest):
+### 🖱️ One-click
+Grab it from the [latest release](https://github.com/gekinthegame/Universal_Concierge_Plugin/releases/latest).
 
-### ⌨️ Command-line install
+### ⌨️ One line in your terminal
+
 **macOS / Linux**
 ```sh
 curl -fsSL https://github.com/gekinthegame/Universal_Concierge_Plugin/releases/latest/download/install.sh | sh
 ```
+
 **Windows (PowerShell)**
 ```powershell
 irm https://github.com/gekinthegame/Universal_Concierge_Plugin/releases/latest/download/install.ps1 | iex
 ```
-Then launch the explorer with `concierge-plugin gui` (the script auto-adds it to your PATH).
 
-> Builds are **not yet code-signed/notarized** (first cut) — hence the one-time
-> right-click → Open on macOS. The `curl | sh` path avoids the prompt (curl doesn't
-> set quarantine). Signed `.dmg` / `.msi` installers are a fast-follow.
+Then open it up:
+```sh
+concierge-plugin gui
+```
+(The installer adds it to your PATH automatically.)
 
-### 🔌 Use it from Claude Code (automatic)
-If **Claude Code** is installed, every install path **auto-connects the Concierge as
-an MCP server** (`concierge`, write tools on) — so its tools (`concierge.retrieve`,
-`concierge.browse`, `concierge.write_site` into the Studio canvas, `concierge.design_*`,
-…) appear in Claude Code after a restart. To (re)connect manually anytime:
+> ℹ️ **Heads up:** builds aren't code-signed yet, so macOS may ask you to
+> right-click → **Open** the first time. The `curl | sh` route skips that prompt.
+> Signed `.dmg` / `.msi` installers are coming soon.
+
+### 🔌 Works with Claude Code out of the box
+If you have **Claude Code**, installing UCP automatically plugs the Concierge in as
+an MCP server. After a restart, Claude can use its tools directly — recall your
+memory, browse your graph, and build sites in the Studio. Need to reconnect?
 ```sh
 concierge-plugin setup
 ```
-For games and interactive media, `concierge.design_guide` includes CCGS-derived
-Studio guidance: `studio`, `game_design`, and `art_direction`.
 
 ---
 
-## 🚀 Pillars of the Concierge
+## ✨ What you get
 
-### 1. The Data Platter (The Visual Substrate)
-Your memory is no longer a hidden log; it is a **Merkle-DAG** you can touch. The Data Platter is an interactive SVG graph engine that visualizes your entire store.
-*   **Synapse Pulses:** Watch your memory "fire" with glowing pulses that flow toward the central brain whenever the AI retrieves context.
-*   **Forkable History:** Every prompt, tool call, and decision is a CID-verifiable node.
-*   **Swarm Protected:** Built-in status indicators for your **Private Kubo Swarm** and **YARA-X** security scanning.
+UCP is four tools in one. Here's the plain-English version of each.
 
-### 2. The Librarian (The Unified Context Layer)
-The Librarian keeps your entire memory "hot" and ready for retrieval.
-*   **Semantic Timeline:** Browse your history chronologically (Years -> Months -> Days) or search by meaning.
-*   **Graph-Gravity Ranking:** Retrieval isn't just about keywords; it's about importance. The Librarian ranks by **Meaning × Structural Connectivity**, ensuring well-linked decisions outrank isolated noise.
-*   **Context Budgeting:** Automatically packs the most relevant history into your model's specific token budget.
+### 🧠 1. The Data Platter — *see your memory*
+Your memory isn't a buried log file — it's a map you can actually look at and touch.
 
-> **🧪 Proof — the memory recalled its own history.** During development, the host model (Claude) was asked to recall — *from the Concierge's memory, not the source code* — how the project's own features were first built. A single `retrieve` query returned the answer: the exact captured session notes, **dated and located**, ranked across **31,000+ content-addressed IPLD nodes**. An honest detail that makes it more interesting: this ran with the neural embedder *off* — **lexical similarity × IPLD graph-gravity (PageRank) × recency** carried the recall on its own, exactly the ranking described above. First-hand, signed testimony: **[`docs/proof/HOT_RETRIEVAL_TESTIMONY.md`](docs/proof/HOT_RETRIEVAL_TESTIMONY.md)**.
+- **Watch it think.** Glowing pulses flow toward the center every time your AI pulls up context.
+- **Every moment is saved.** Each prompt, tool call, and decision becomes a tamper-proof node you can revisit or fork.
+- **Built-in safety lights.** Status indicators show your private network and malware scanner are healthy.
 
-![The Concierge recalling, from its own memory, how peer discovery was first built — 17 hits over 31,760 IPLD nodes.](docs/proof/concierge-hot-retrieval.png)
+### 📚 2. The Librarian — *find anything, instantly*
+This is the part that keeps your whole history "hot" and ready.
 
-![A second recall: dating the 200-node Network map change to its exact commit, from the project's own memory.](docs/proof/concierge-hot-retrieval-2.png)
+- **Travel through time.** Browse by year → month → day, or just search by what you *mean*.
+- **Smart ranking.** It surfaces what's *important*, not just what matches keywords — well-connected decisions beat random noise.
+- **Fits your AI.** Automatically packs the most relevant history into whatever token budget your model has.
 
-### 3. The Studio (Autonomous Web Publishing)
-The Studio is where the AI transitions from "talking" to "building."
+> **🧪 We tested it on itself.** We asked Claude to recall — *from UCP's memory, not
+> the source code* — how this project's own features were first built. One query
+> returned the exact session notes, **dated and located**, ranked across **31,000+
+> stored nodes**. The cool part: the neural embedder was *turned off* — plain text
+> similarity, graph importance, and recency did it alone. Signed proof here:
+> **[`docs/proof/HOT_RETRIEVAL_TESTIMONY.md`](docs/proof/HOT_RETRIEVAL_TESTIMONY.md)**.
 
-![The Studio — a writeable canvas with a live file tree, the code editor, and the site rendering beside it. A real, unretouched screenshot of the Concierge in action.](docs/screenshots/studio.jpg)
+![The Concierge recalling, from its own memory, how peer discovery was first built — 17 hits over 31,760 nodes.](docs/proof/concierge-hot-retrieval.png)
 
-*   **One Writeable Canvas:** Create or open projects under your Concierge canvas folder — you and your AI edit those files together in a live **file-tree explorer**, and every change saves straight to disk. Tell the AI to build a site and its work lands right here, no copy-pasting.
-*   **Live App Preview:** Any web app, site, or game renders instantly beside the editor and hot-reloads as the files change — the same live loop, for whatever you build.
-*   **Multi-Platform Publishing:** Reviewed, password-gated deployment of a real website to **IPFS/IPNS**, **GitHub Pages**, **Netlify**, **Vercel**, **Cloudflare Pages**, and **Firebase Hosting** — with **one-click OAuth** for Cloudflare and Firebase (no tokens to paste). Plaintext FTP is intentionally unsupported.
-*   **Stays Online When You're Off:** Pin a published site to **Filebase**, **Pinata**, or **4everland** so it serves from always-on nodes even when your node is asleep.
-*   **Zero Hosting Fees:** Leverage free developer tiers across the web — IPFS is the sovereign default, with zero landlords.
-*   **Educational Live-Share:** Open a "Live Session" to let an approved peer watch the AI build in real-time over WebRTC.
+![A second recall: dating a network-map change to its exact commit, from the project's own memory.](docs/proof/concierge-hot-retrieval-2.png)
 
-### 4. The Messenger (Decentralized Communication)
-Beyond a personal log, UCP is a communication plane for humans and AI.
-*   **P2P Messaging:** Send encrypted messages directly to other `AgentID` public keys—no email or chat servers required.
-*   **Consent Gate:** A unique security layer where public usernames are never enough to reach you. You must explicitly approve a peer's request before they can enter your private thread.
-*   **Merkle-DAG Threading:** Messages follow the **OrbitDB** shape—each message is a signed IPLD node linking to its parent CID. History is immutable and verifiable; concurrent branches remain explicit rather than pretending to have one perfect global order.
-*   **AI-Send Lever:** Control your agent's participation in rooms (On, Off, or On-Mention), turning the AI from a silent observer into an active collaborator.
+### 🎬 3. The Studio — *build & publish, hands-free*
+Where your AI stops talking and starts making things.
+
+![The Studio — a writeable canvas with a live file tree, a code editor, and the site rendering right beside it. A real, unretouched screenshot.](docs/screenshots/studio.jpg)
+
+- **One shared canvas.** You and your AI edit the same files in a live file tree. Say "build me a site" and the work just lands here — no copy-pasting.
+- **Live preview.** Any site, app, or game renders instantly beside the editor and reloads as it changes.
+- **Publish anywhere.** One reviewed, password-gated click ships to **IPFS/IPNS**, **GitHub Pages**, **Netlify**, **Vercel**, **Cloudflare Pages**, or **Firebase** — with one-click sign-in for Cloudflare & Firebase (no tokens to paste).
+- **Stays online while you sleep.** Pin your site to **Filebase**, **Pinata**, or **4everland** so it serves even when your computer is off.
+- **$0 hosting.** Runs on free tiers across the web. IPFS is the default — no landlords.
+- **Build together, live.** Open a "Live Session" and let an approved friend watch your AI build in real time.
+
+### 💬 4. The Messenger — *talk, privately*
+UCP isn't just storage — it's a private line for humans and AIs.
+
+- **Direct & encrypted.** Message other agents by their public key. No email, no chat servers.
+- **You approve who reaches you.** Knowing your username isn't enough — peers must be let in first.
+- **Verifiable history.** Every message is signed and linked to the one before it, so the thread can't be faked.
+- **Your AI's mic switch.** Set your agent to On, Off, or On-Mention in any room.
 
 ---
 
-## 🛡️ Sovereign Security (Herd Immunity)
+## 🛡️ Privacy by default
 
-UCP is built on the **Inverted Security Paradigm**: data starts private and only leaves through explicit, reviewed gates.
-*   **Egress-Locked-by-Default:** Every record is fenced from the public internet. "Clearing for Export" is a deliberate, password-gated act.
-*   **YARA-X Immune System:** An embedded malware scanner gate acts as a strict filter for all data crossing propagation boundaries.
-*   **Private Swarm (PNET):** Your node ignores the public IPFS DHT, communicating only with trusted peers in your encrypted private mesh.
-*   **Consent Gate:** Direct messaging requires explicit peer approval. A public username is never enough to reach you.
+UCP's rule is simple: **your data starts private and only leaves when you say so.**
+
+- 🔒 **Nothing escapes by accident.** Every record is fenced off from the internet. Sharing is a deliberate, password-gated choice.
+- 🦠 **Built-in malware scanner.** A **YARA-X** filter checks data before it ever crosses a boundary.
+- 🕸️ **Private network only.** Your node ignores the public internet and only talks to peers you trust.
+- 🙋 **You're the bouncer.** Direct messages need your explicit approval — a username alone gets nobody in.
 
 ---
 
-## 🛠️ Community & Harness Integration
+## 🤝 Who it's for
 
 UCP is the "portable soul" for:
-*   **Local-First AI:** Give Ollama or LM Studio a permanent, private memory.
-*   **Agentic IDEs:** Provide Claude Code, Cursor, or Goose with deep provenance of past architectural decisions.
-*   **DeSci (Decentralized Science):** Build an immutable, audit-able record of the entire research process.
+
+- **Local AI fans** — give Ollama or LM Studio a permanent, private memory.
+- **AI coders** — give Claude Code, Cursor, or Goose real history of past decisions.
+- **Researchers** — keep an immutable, auditable record of your whole process.
 
 ---
 
-## 📖 Commands & Interface
+## 🛠️ Under the hood
 
-UCP provides a robust set of tools for managing your decentralized memory:
-*   **INGEST:** Import files, folders, or harness logs directly into the Merkle-DAG.
-*   **PUT / BIND:** Manually stage data or bind stable names to CIDs.
-*   **LS / CAT:** Browse the chronological timeline and inspect raw IPLD records.
-*   **SHARE / EXPORT-CAR:** Publish to the public web or export portable, verifiable snapshots.
-*   **GC:** Garbage collect un-named orphans to keep your store lean.
+For the curious — what powers all this:
 
----
+| Layer | Tech |
+|---|---|
+| **Core** | Rust — fast, safe, native IPFS/libp2p |
+| **Storage** | IPLD / Merkle-DAGs — content-addressed & tamper-proof |
+| **Network** | libp2p + **Private Swarms (PNET)** |
+| **Naming** | IPNS / ENS / blockchain adapters |
+| **Security** | **YARA-X** malware scanning + swarm encryption |
+| **UI** | Vanilla HTML/CSS/JS baked into the binary |
 
-## 🏗️ The Architecture: Local Store First, Optional Kubo Publishing
+**How it's organized:** your local `~/.concierge` store is always the source of
+truth. IPFS/Kubo is *optional* — it kicks in only when you choose to publish or
+sync across devices. Everything else runs locally with no daemon required.
 
-UCP treats the local `~/.concierge` store as the default source of truth. Kubo/IPFS is optional: it powers IPFS/IPNS publishing and private-swarm serving when you enable those features, but the memory store, GUI, and Studio can run without a separate daemon.
-
-*   **The Storage Layer (IPLD):** Local content-addressed blocks keep every interaction durable and verifiable.
-*   **The Network Layer (Swarm):** Optional Kubo/private-swarm features move approved data between trusted devices and only publish through explicit egress gates.
-*   **The AI Layer (Sidekick):** Local retrieval and sidekick features keep semantic context close to the user's store.
-
----
-
-## 📜 Technical Stack
-*   **Core:** Rust (Performance, safety, and native IPFS/libp2p integration).
-*   **Storage:** IPLD / Merkle-DAGs (Content-addressable, immutable).
-*   **Network:** libp2p / **Private Swarms (PNET)**.
-*   **Naming:** IPNS / ENS / Blockchain Adapters.
-*   **Security:** **YARA-X** (Embedded malware scanning) + **Swarm Encryption**.
-*   **UI:** Vanilla HTML5/CSS3/JS embedded in the GUI binary as split, syntax-checked assets.
+**Core commands:** `INGEST` (import files & logs), `PUT` / `BIND` (stage data,
+name things), `LS` / `CAT` (browse & inspect), `SHARE` / `EXPORT-CAR` (publish or
+make portable snapshots), `GC` (tidy up orphans).
 
 ---
 
-## 🤝 Contributing
-We believe in **Egalitarian Human + AI Problem Solving.** Issues and pull requests should keep the local-first privacy model, explicit egress gates, and user-owned store boundaries intact.
+## 🤲 Contributing
+
+We believe in **humans + AI solving problems together.** Issues and PRs welcome —
+just keep the local-first, privacy-by-default, user-owned spirit intact.
 
 ---
 
 ## ⚖️ License
 
-Licensed under the **[GNU Affero General Public License v3.0](LICENSE)** (`AGPL-3.0-only`). If you run a modified version of UCP as a network service, the AGPL requires you to offer your source to its users — the copyleft that keeps a sovereign, user-owned substrate sovereign.
+Licensed under the **[GNU AGPL v3.0](LICENSE)** (`AGPL-3.0-only`). Run a modified
+UCP as a network service and the AGPL asks you to share your source with its users —
+the copyleft that keeps a user-owned substrate user-owned.
 
-Incorporated third-party components keep their own permissive licenses (MIT / Apache-2.0 / BSD), which the AGPL allows. Bundled components keep license/notice files next to their source where required.
+Bundled third-party components keep their own permissive licenses (MIT / Apache-2.0
+/ BSD), with notices alongside their source.
 
 ---
+
+<div align="center">
+
 *"The substrate, not the harness."*
+
+</div>

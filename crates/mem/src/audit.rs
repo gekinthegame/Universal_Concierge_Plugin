@@ -264,20 +264,19 @@ pub(crate) fn review_with_project_files(written: &[FileWrite], project_files: &s
                     detail: format!("imports '{}', which no written file provides", import.spec),
                 }),
                 Resolution::Found(target) => {
-                    if let Some(name) = &import.default {
-                        if !default_exports
+                    if let Some(name) = &import.default
+                        && !default_exports
                             .get(target.as_str())
                             .copied()
                             .unwrap_or(false)
-                        {
-                            report.phantom_imports.push(Phantom {
-                                file: file.path.clone(),
-                                detail: format!(
-                                    "imports `{name}` as the default from '{}', which has no default export",
-                                    import.spec
-                                ),
-                            });
-                        }
+                    {
+                        report.phantom_imports.push(Phantom {
+                            file: file.path.clone(),
+                            detail: format!(
+                                "imports `{name}` as the default from '{}', which has no default export",
+                                import.spec
+                            ),
+                        });
                     }
                     if let Some(syms) = exports.get(target.as_str()) {
                         for name in &import.names {

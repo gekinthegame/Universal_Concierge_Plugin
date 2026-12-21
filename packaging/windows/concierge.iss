@@ -5,7 +5,7 @@
 ; icon.ico, and launch.vbs staged next to this script).
 
 #define AppName "Universal Concierge"
-#define AppVer "0.1.0"
+#define AppVer "0.1.4"
 
 [Setup]
 AppId={{8F3A1C72-1E4D-4B9A-9C5E-2A7B6D0F1E22}
@@ -30,6 +30,7 @@ Name: "desktopicon"; Description: "Create a &desktop icon"; GroupDescription: "A
 [Files]
 Source: "concierge-plugin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "concierge-kernel.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "concierge-resident.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico";             DestDir: "{app}"; Flags: ignoreversion
 Source: "launch.vbs";           DestDir: "{app}"; Flags: ignoreversion
 

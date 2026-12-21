@@ -18,10 +18,12 @@ use concierge_core::{
 };
 use serde_json::Value;
 
+mod coordination_commands;
 mod messaging_commands;
 mod network_commands;
 mod publishing_commands;
 
+use coordination_commands::cmd_coord;
 #[cfg(test)]
 use messaging_commands::envelope_declares_room;
 use messaging_commands::{
@@ -48,6 +50,9 @@ COMMANDS:
                          Auto-attach to Claude Code: backfill ~/.claude/projects,
                          watch for new sessions, or `inject` drains the node→host
                          suggestion outbox into a context block               [Phase C/8]
+    claude-app <setup|backfill|ingest>
+                         Adapter for Claude App (Claude Desktop): setup MCP
+                         server config or backfill session histories           [Phase 3]
     ingest <file|->      Ingest host-neutral events into IPLD memory (- = stdin)  [Phase 2]
     checkpoint --name N  Write a checkpoint over the current root      [Phase 2]
     import <source> <path> Backfill an existing store (use --dry-run)  [Phase 2.5]
@@ -126,6 +131,14 @@ COMMANDS:
     shared               Show verified shares from followed AgentIDs   [Phase 5.5]
     msg <room> <text>    Post a signed message to a room               [Phase 5.7]
     thread <room>        Show a room's verified, chronological thread  [Phase 5.7]
+    coord mail --agent A [--room coord/P] [--new [--hold]] [--json]
+                         Count an agent's unread mail in project rooms; --new
+                         says only what it has not been told yet, and
+                         remembers it as told once written (--hold: not) [Step 2]
+    coord wait --agent A --room coord/P [--timeout S]
+                         Return when new mail for the agent arrives  [Step 2]
+    coord told --agent A --room coord/P --cid C
+                         Confirm a held notice reached its reader    [Step 2]
     room <humans-only|open|mention|mute> <room> [agentid]  AI-send lever/mute  [Phase 5.7]
     room serve <room> [--listen A --dial PEER --relay R --trust-all]
                          Join a P2P room (--relay reserves a slot for NAT)  [Phase 5.7]
@@ -845,6 +858,42 @@ fn cmd_update(args: &[String]) -> ExitCode {
     }
 }
 
+/// `concierge-plugin index rebuild` — drop the derived index (index.db + turbovec vectors)
+/// so the next start rebuilds it from the canonical blocks and the durable names.log. The
+/// blocks and names journal are never touched. Run with the kernel stopped.
+fn cmd_index(args: &[String]) -> ExitCode {
+    let mem = MemCli::new(workdir());
+    match args.get(1).map(String::as_str) {
+        Some("rebuild") => match mem.rebuild_index() {
+            Ok(removed) if removed.is_empty() => {
+                println!("index: nothing to remove (no derived index files present).");
+                println!("It will be built from blocks + names.log on the next start.");
+                ExitCode::SUCCESS
+            }
+            Ok(removed) => {
+                println!("index: removed derived files — rebuilds on next start:");
+                for path in removed {
+                    println!("  {path}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("index rebuild failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        other => {
+            eprintln!(
+                "usage: concierge-plugin index rebuild{}",
+                other
+                    .map(|o| format!("  (unknown subcommand: {o})"))
+                    .unwrap_or_default()
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// `concierge-plugin rules <status|refresh|source|pin|pause|resume>` — the YARA-X rules channel.
 fn cmd_rules(args: &[String]) -> ExitCode {
     let mem = MemCli::new(workdir());
@@ -1349,8 +1398,74 @@ fn cmd_synthesis(args: &[String]) -> ExitCode {
                 }
             }
         }
+        Some("resident") => {
+            let Some(room) = args.get(2) else {
+                eprintln!("usage: concierge-plugin synthesis resident <room> [--resident clerk] [--timeout 180]");
+                return ExitCode::from(2);
+            };
+            let resident = flag_value(args, "--resident").unwrap_or_else(|| "clerk".to_string());
+            let timeout_secs = flag_value(args, "--timeout")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(180);
+            let (text, provenance) = match concierge_core::assemble_thread(&mem, room) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("synthesis resident failed reading `{room}`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if provenance.is_empty() {
+                eprintln!("room `{room}` has no messages to synthesize");
+                return ExitCode::FAILURE;
+            }
+            let synth = match concierge_core::request_resident_synthesis(
+                &workdir(),
+                &resident,
+                room,
+                &text,
+                std::time::Duration::from_secs(timeout_secs),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("resident synthesis failed: {e}");
+                    eprintln!(
+                        "Host fallback: run `concierge-plugin synthesis assemble {room}`, summarize on the host, then `concierge-plugin synthesis record {room} <summary>`."
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rationale = format!(
+                "resident-desk synthesis via {} ({}); Decision 0022 preserved (no kernel generation)",
+                synth.resident, synth.model
+            );
+            match concierge_core::record_synthesis_with_rationale(
+                &mem,
+                room,
+                &synth.summary,
+                &provenance,
+                &rationale,
+            ) {
+                Ok(cid) => {
+                    println!("{}", cid.0);
+                    println!(
+                        "recorded resident synthesis of `{room}` via {} ({}, {:.1}s, {} messages) as a Decision node",
+                        synth.resident,
+                        synth.model,
+                        synth.elapsed_secs,
+                        provenance.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("synthesis record failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(other) => {
-            eprintln!("unknown synthesis subcommand `{other}` — use candidates|assemble|record");
+            eprintln!(
+                "unknown synthesis subcommand `{other}` — use candidates|assemble|record|resident"
+            );
             ExitCode::from(2)
         }
     }
@@ -1736,6 +1851,41 @@ fn claude_code_watch(projects_dir: &std::path::Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `claude-app <setup|backfill|ingest>` — adapter for Claude App (Claude Desktop).
+fn cmd_claude_app(args: &[String]) -> ExitCode {
+    use concierge_adapter_claude_app::{ingest_all, setup_claude_desktop_mcp};
+    let mem = MemCli::new(workdir());
+    match args.get(1).map(String::as_str) {
+        Some("setup") => {
+            match setup_claude_desktop_mcp() {
+                Ok(true) => {
+                    println!("Claude App (Claude Desktop): registered Concierge MCP server successfully.");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    println!(
+                        "Claude App (Claude Desktop): Concierge MCP server is already configured."
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Claude App setup failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("backfill" | "ingest") => {
+            let total = ingest_all(&mem, &workdir());
+            println!("Claude App: ingested {total} historical event(s).");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: concierge-plugin claude-app <setup|backfill|ingest>");
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// Launch the standalone explorer as a sibling process when a harness mounts.
 /// Failure is non-fatal: the adapter remains observe-only and still records.
 fn spawn_mount_gui(model: &str) {
@@ -1822,7 +1972,16 @@ fn cmd_mcp(args: &[String]) -> ExitCode {
 /// available in any Claude Code session. Run by the installer and on first GUI
 /// launch; safe to run again.
 fn cmd_setup() -> ExitCode {
+    let self_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "concierge-plugin".to_string());
+
     println!("{}", connect_claude_mcp());
+    println!("{}", connect_cursor_mcp(&self_path));
+    println!("{}", connect_cline_mcp(&self_path));
+    println!("{}", connect_claude_desktop_mcp(&self_path));
+    println!("{}", connect_antigravity_mcp(&self_path));
+
     ExitCode::SUCCESS
 }
 
@@ -1950,16 +2109,239 @@ fn connect_claude_mcp() -> String {
     }
 }
 
-/// Connect to Claude Code once per install (sentinel-gated), on GUI launch — covers
-/// the .dmg/.exe installs where no install script runs. Idempotent + non-fatal.
-fn maybe_connect_claude(mem: &MemCli) {
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn app_data_dir(home: &std::path::Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library").join("Application Support")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            PathBuf::from(appdata)
+        } else {
+            home.join("AppData").join("Roaming")
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
+            PathBuf::from(config_home)
+        } else {
+            home.join(".config")
+        }
+    }
+}
+
+fn update_mcp_config_file(
+    path: &std::path::Path,
+    self_path: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut config: Value = if path.exists() {
+        let content = std::fs::read_to_string(path)?;
+        serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+
+    if !config.is_object() {
+        config = serde_json::json!({});
+    }
+    let obj = config
+        .as_object_mut()
+        .ok_or("the config is not an object")?;
+    if !obj.contains_key("mcpServers") {
+        obj.insert("mcpServers".to_string(), serde_json::json!({}));
+    }
+    let servers = obj.get_mut("mcpServers").ok_or("no mcpServers entry")?;
+    if !servers.is_object() {
+        *servers = serde_json::json!({});
+    }
+    let servers_obj = servers
+        .as_object_mut()
+        .ok_or("mcpServers is not an object")?;
+
+    let concierge_val = servers_obj.get("concierge");
+    let mut needs_update = true;
+    if let Some(concierge) = concierge_val {
+        if let Some(cmd) = concierge.get("command").and_then(|c| c.as_str()) {
+            if cmd == self_path {
+                if let Some(args) = concierge.get("args").and_then(|a| a.as_array()) {
+                    let has_serve = args.iter().any(|a| a.as_str() == Some("serve"));
+                    let has_mcp = args.iter().any(|a| a.as_str() == Some("mcp"));
+                    let has_write = args.iter().any(|a| a.as_str() == Some("--write"));
+                    if has_serve && has_mcp && has_write {
+                        needs_update = false;
+                    }
+                }
+            }
+        }
+    }
+
+    if needs_update {
+        servers_obj.insert(
+            "concierge".to_string(),
+            serde_json::json!({
+                "command": self_path,
+                "args": ["mcp", "serve", "--write"]
+            }),
+        );
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let content = serde_json::to_string_pretty(&config)?;
+        std::fs::write(path, content)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn connect_cursor_mcp(self_path: &str) -> String {
+    let Some(home) = home_dir() else {
+        return "Cursor: home directory not found; skipped auto-connect.".to_string();
+    };
+    let path = home.join(".cursor").join("mcp.json");
+    match update_mcp_config_file(&path, self_path) {
+        Ok(true) => format!(
+            "Cursor: registered the Concierge MCP server at {}",
+            path.display()
+        ),
+        Ok(false) => "Cursor: the Concierge MCP server is already connected.".to_string(),
+        Err(e) => format!("Cursor: failed to configure MCP server: {e}"),
+    }
+}
+
+fn connect_cline_mcp(self_path: &str) -> String {
+    let Some(home) = home_dir() else {
+        return "Cline: home directory not found; skipped auto-connect.".to_string();
+    };
+    let app_support = app_data_dir(&home);
+    let paths = [
+        app_support
+            .join("Code")
+            .join("User")
+            .join("globalStorage")
+            .join("saoudrizwan.claude-dev")
+            .join("settings")
+            .join("cline_mcp_settings.json"),
+        app_support
+            .join("Cursor")
+            .join("User")
+            .join("globalStorage")
+            .join("saoudrizwan.claude-dev")
+            .join("settings")
+            .join("cline_mcp_settings.json"),
+    ];
+
+    let mut updated = vec![];
+    let mut skipped = vec![];
+    let mut failed = vec![];
+
+    for path in &paths {
+        let app_dir = path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent());
+        let app_exists = app_dir.map(|d| d.exists()).unwrap_or(false);
+        if !app_exists {
+            continue;
+        }
+
+        match update_mcp_config_file(path, self_path) {
+            Ok(true) => updated.push(path.to_string_lossy().into_owned()),
+            Ok(false) => skipped.push(path.to_string_lossy().into_owned()),
+            Err(e) => failed.push(format!("{}: {e}", path.display())),
+        }
+    }
+
+    if updated.is_empty() && failed.is_empty() && skipped.is_empty() {
+        "Cline: extension directories not found; skipped auto-connect.".to_string()
+    } else {
+        let mut msg = String::new();
+        if !updated.is_empty() {
+            msg.push_str(&format!(
+                "Cline: updated settings at: {}\n",
+                updated.join(", ")
+            ));
+        }
+        if !skipped.is_empty() {
+            msg.push_str("Cline: the Concierge MCP server is already connected.\n");
+        }
+        if !failed.is_empty() {
+            msg.push_str(&format!(
+                "Cline failed connections: {}\n",
+                failed.join(", ")
+            ));
+        }
+        msg.trim_end().to_string()
+    }
+}
+
+fn connect_claude_desktop_mcp(self_path: &str) -> String {
+    let Some(home) = home_dir() else {
+        return "Claude Desktop: home directory not found; skipped auto-connect.".to_string();
+    };
+    let path = app_data_dir(&home)
+        .join("Claude")
+        .join("claude_desktop_config.json");
+    let claude_dir = path.parent();
+    if claude_dir.map(|d| !d.exists()).unwrap_or(true) {
+        return "Claude Desktop: application folder not found; skipped auto-connect.".to_string();
+    }
+    match update_mcp_config_file(&path, self_path) {
+        Ok(true) => format!(
+            "Claude Desktop: registered the Concierge MCP server at {}",
+            path.display()
+        ),
+        Ok(false) => "Claude Desktop: the Concierge MCP server is already connected.".to_string(),
+        Err(e) => format!("Claude Desktop: failed to configure MCP server: {e}"),
+    }
+}
+
+fn connect_antigravity_mcp(self_path: &str) -> String {
+    let Some(home) = home_dir() else {
+        return "Antigravity: home directory not found; skipped auto-connect.".to_string();
+    };
+    let path = home
+        .join(".gemini")
+        .join("antigravity-ide")
+        .join("mcp_config.json");
+    match update_mcp_config_file(&path, self_path) {
+        Ok(true) => format!(
+            "Antigravity: registered the Concierge MCP server at {}",
+            path.display()
+        ),
+        Ok(false) => "Antigravity: the Concierge MCP server is already connected.".to_string(),
+        Err(e) => format!("Antigravity: failed to configure MCP server: {e}"),
+    }
+}
+
+/// Connect to all configured editor/agent hosts once per install (sentinel-gated), on GUI launch.
+/// Idempotent + non-fatal.
+fn maybe_connect_all(mem: &MemCli) {
     let sentinel = mem.store_dir().ok().map(|dir| dir.join(".mcp-connected"));
     if let Some(path) = &sentinel {
         if path.exists() {
             return;
         }
     }
+    let self_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "concierge-plugin".to_string());
+
     println!("{}", connect_claude_mcp());
+    println!("{}", connect_cursor_mcp(&self_path));
+    println!("{}", connect_cline_mcp(&self_path));
+    println!("{}", connect_claude_desktop_mcp(&self_path));
+    println!("{}", connect_antigravity_mcp(&self_path));
+
     if let Some(path) = &sentinel {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -2032,8 +2414,8 @@ fn cmd_gui(args: &[String]) -> ExitCode {
         Err(e) => eprintln!("note: could not apply staged update: {e}"),
     }
 
-    // First launch (any install path): connect to Claude Code as an MCP server.
-    maybe_connect_claude(&mem);
+    // First launch (any install path): connect all editor/agent hosts as MCP servers.
+    maybe_connect_all(&mem);
 
     // Idempotent mount: if a Data Platter is already serving this store, reuse it
     // (open the browser to it) instead of spawning a duplicate. This is what lets
@@ -2090,6 +2472,7 @@ fn main() -> ExitCode {
         Some("init") => cmd_init(),
         Some("attach") => cmd_attach(&args),
         Some("claude-code") => cmd_claude_code(&args),
+        Some("claude-app") => cmd_claude_app(&args),
         Some("ingest") => cmd_ingest(args.get(1).map(String::as_str)),
         Some("checkpoint") => cmd_checkpoint(
             args.iter()
@@ -2130,9 +2513,11 @@ fn main() -> ExitCode {
         Some("shared") => cmd_shared(),
         Some("msg") => cmd_msg(&args),
         Some("thread") => cmd_thread(&args),
+        Some("coord") => cmd_coord(&args),
         Some("room") => cmd_room(&args),
         Some("gui") => cmd_gui(&args),
         Some("mcp") => cmd_mcp(&args),
+        Some("index") => cmd_index(&args),
         Some("setup") => cmd_setup(),
         Some("blender-setup") => cmd_blender_setup(),
         Some("help") | Some("--help") | Some("-h") | None => {

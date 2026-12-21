@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "concierge": {
+      "command": "/path/to/concierge-plugin",
+      "args": ["mcp", "serve", "--write"],
+      "env": { "CONCIERGE_AGENT": "clapp", "CONCIERGE_ROOM": "coord/your-project" }
+    }
+  }
+}

@@ -316,9 +316,9 @@ mod tests {
     #[test]
     fn translates_openclaw_session() {
         let evs = events(&[
-            r##"{"type":"session","version":3,"id":"29468113-f927-4030-859b-34d7020ba6de","timestamp":"2026-06-19T23:42:01.534Z","cwd":"/Users/quinonesfam/.openclaw/workspace"}"##,
+            r##"{"type":"session","version":3,"id":"29468113-f927-4030-859b-34d7020ba6de","timestamp":"2026-06-19T23:42:01.534Z","cwd":"/Users/alice/.openclaw/workspace"}"##,
             r##"{"type":"message","id":"d1353534","parentId":"26423184","timestamp":"2026-06-19T23:42:01.642Z","message":{"role":"user","content":"Wake up, my friend!"}}"##,
-            r##"{"type":"message","id":"fef3495b","parentId":"e2ce973d","timestamp":"2026-06-20T00:52:04.371Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_evfrjypm","name":"read","arguments":{"path":"/Users/quinonesfam/.openclaw/workspace/UCP/README.md"}}]}}"##,
+            r##"{"type":"message","id":"fef3495b","parentId":"e2ce973d","timestamp":"2026-06-20T00:52:04.371Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_evfrjypm","name":"read","arguments":{"path":"/Users/alice/.openclaw/workspace/UCP/README.md"}}]}}"##,
             r##"{"type":"message","id":"08623904","parentId":"fef3495b","timestamp":"2026-06-20T00:52:04.585Z","message":{"role":"toolResult","toolCallId":"call_evfrjypm","toolName":"read","content":[{"type":"text","text":"# UCP"}]}}"##,
         ]);
         assert_eq!(evs.len(), 5); // Started + UserPrompt + ToolCallStarted + ToolCallFinished + SessionEnded

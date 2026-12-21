@@ -17,6 +17,7 @@ concierge-core = { path = "../core", features = ["semantic-embed"] }
 concierge-adapter-jsonl = { path = "../adapter-jsonl" }
 concierge-adapter-hermes = { path = "../adapter-hermes" }
 concierge-adapter-claude-code = { path = "../adapter-claude-code" }
+concierge-adapter-claude-app = { path = "../adapter-claude-app" }
 concierge-gui = { path = "../gui" }
 concierge-net = { path = "../net" }
 concierge-mcp = { path = "../mcp" }
@@ -30,3 +31,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

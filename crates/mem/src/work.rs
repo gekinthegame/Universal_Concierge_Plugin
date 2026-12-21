@@ -36,11 +36,22 @@ pub struct WorkFile {
     pub cid: Cid,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkTokenStats {
+    pub planner_model: String,
+    pub worker_model: String,
+    pub worker_calls: usize,
+    pub worker_prompt_chars: usize,
+    pub worker_output_chars: usize,
+    pub est_tokens_offloaded_to_worker: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkReport {
     pub plan: Cid,
     pub worker_response: Cid,
     pub files: Vec<WorkFile>,
+    pub token_stats: WorkTokenStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,10 +345,10 @@ pub(crate) fn public_symbols(content: &str) -> Vec<String> {
             None => None,
         };
 
-        if let Some(decl) = decl {
-            if let Some(rest) = DECL.iter().find_map(|kw| decl.strip_prefix(kw)) {
-                push(&leading_ident(rest.trim_start()), &mut names);
-            }
+        if let Some(decl) = decl
+            && let Some(rest) = DECL.iter().find_map(|kw| decl.strip_prefix(kw))
+        {
+            push(&leading_ident(rest.trim_start()), &mut names);
         }
     }
     names
@@ -979,14 +990,14 @@ fn build_macos_sandbox_profile(workspace: &Path, allow_network: bool) -> String 
         " (subpath \"{}\")",
         sbpl_string(&workspace.to_string_lossy())
     );
-    if let Ok(canonical) = workspace.canonicalize() {
-        if canonical != workspace {
-            let _ = write!(
-                write_filters,
-                " (subpath \"{}\")",
-                sbpl_string(&canonical.to_string_lossy())
-            );
-        }
+    if let Ok(canonical) = workspace.canonicalize()
+        && canonical != workspace
+    {
+        let _ = write!(
+            write_filters,
+            " (subpath \"{}\")",
+            sbpl_string(&canonical.to_string_lossy())
+        );
     }
     let concierge = workspace.join(".concierge");
     let concierge_deny = if concierge.exists() {

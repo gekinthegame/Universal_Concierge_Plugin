@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "CONCIERGE_BIN=/Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/target/debug/concierge-plugin python3 /Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/adapters/claude-code/concierge_hook.py"
+            "command": "CONCIERGE_BIN=$HOME/.local/bin/concierge-plugin python3 /path/to/Universal_Concierge_Plugin/adapters/claude-code/concierge_hook.py"
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "CONCIERGE_BIN=/Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/target/debug/concierge-plugin python3 /Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/adapters/claude-code/concierge_hook.py"
+            "command": "CONCIERGE_BIN=$HOME/.local/bin/concierge-plugin python3 /path/to/Universal_Concierge_Plugin/adapters/claude-code/concierge_hook.py"
           }
         ]
       }
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "CONCIERGE_BIN=/Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/target/debug/concierge-plugin python3 /Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/adapters/claude-code/concierge_hook.py"
+            "command": "CONCIERGE_BIN=$HOME/.local/bin/concierge-plugin python3 /path/to/Universal_Concierge_Plugin/adapters/claude-code/concierge_hook.py"
           }
         ]
       }
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "CONCIERGE_BIN=/Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/target/debug/concierge-plugin python3 /Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/adapters/claude-code/concierge_hook.py"
+            "command": "CONCIERGE_BIN=$HOME/.local/bin/concierge-plugin python3 /path/to/Universal_Concierge_Plugin/adapters/claude-code/concierge_hook.py"
           }
         ]
       }
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "CONCIERGE_BIN=/Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/target/debug/concierge-plugin python3 /Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/adapters/claude-code/concierge_hook.py"
+            "command": "CONCIERGE_BIN=$HOME/.local/bin/concierge-plugin python3 /path/to/Universal_Concierge_Plugin/adapters/claude-code/concierge_hook.py"
           }
         ]
       }
@@ -57,7 +57,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "CONCIERGE_BIN=/Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/target/debug/concierge-plugin python3 /Users/quinonesfam/Desktop/Universal_Concierge_Pluggin/adapters/claude-code/concierge_hook.py"
+            "command": "CONCIERGE_BIN=$HOME/.local/bin/concierge-plugin python3 /path/to/Universal_Concierge_Plugin/adapters/claude-code/concierge_hook.py"
           }
         ]
       }

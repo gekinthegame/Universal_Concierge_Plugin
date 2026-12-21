@@ -275,14 +275,53 @@ impl Config {
         project_root.join(CONFIG_PATH)
     }
 
+    /// Write this config back, **preserving everything this struct doesn't model**. The
+    /// file is shared with `mem` — `[models]` (a resident's desk model lives in
+    /// `[models.concierge]`), `[trace]`, `[backend]`, `[verify]` — so a typed round-trip
+    /// that wrote only our own fields silently erased those sections on every save
+    /// (Apply model, rules source, deploys): a user's hand edit "reverted" on launch. We
+    /// overlay our sections onto whatever is on disk instead, key by key: keys we set win,
+    /// keys we don't know survive — including ones inside sections we share (`[checkpoint]`).
     pub fn save_to_project_root(&self, project_root: &Path) -> std::result::Result<(), String> {
         let path = Self::config_path(project_root);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("config dir create ({}): {e}", parent.display()))?;
         }
-        let text = toml::to_string_pretty(self).map_err(|e| format!("config serialize: {e}"))?;
+        let mut document = match std::fs::read_to_string(&path) {
+            Ok(existing) => toml::from_str::<toml::Table>(&existing).map_err(|e| {
+                format!(
+                    "config merge: {} is not valid TOML, refusing to overwrite it: {e}",
+                    path.display()
+                )
+            })?,
+            Err(_) => toml::Table::new(),
+        };
+        let ours =
+            match toml::Value::try_from(self).map_err(|e| format!("config serialize: {e}"))? {
+                toml::Value::Table(table) => table,
+                other => return Err(format!("config serialize: expected a table, got {other}")),
+            };
+        merge_tables(&mut document, ours);
+        let text =
+            toml::to_string_pretty(&document).map_err(|e| format!("config serialize: {e}"))?;
         std::fs::write(&path, text).map_err(|e| format!("config write ({}): {e}", path.display()))
+    }
+}
+
+/// Overlay `ours` onto `theirs`: tables merge recursively, everything else is replaced.
+/// Keys only `theirs` has are kept — that is the whole point.
+fn merge_tables(theirs: &mut toml::Table, ours: toml::Table) {
+    for (key, value) in ours {
+        if let toml::Value::Table(incoming) = value {
+            if let Some(toml::Value::Table(existing)) = theirs.get_mut(&key) {
+                merge_tables(existing, incoming);
+                continue;
+            }
+            theirs.insert(key, toml::Value::Table(incoming));
+        } else {
+            theirs.insert(key, value);
+        }
     }
 }
 
@@ -333,6 +372,54 @@ mod tests {
         assert!(reloaded.network.rendezvous_server);
         assert_eq!(reloaded.network.listen_port, 48011);
         assert!(reloaded.network.rendezvous.contains("/tcp/48011/p2p/"));
+    }
+
+    #[test]
+    fn save_preserves_sections_it_does_not_model() {
+        // The file is shared with `mem`: a resident's desk model lives in [models.concierge]
+        // and mem's [trace] sits beside our sections. Saving must not erase them — or a
+        // hand-edited model choice "reverts" the moment the Brain tab applies a model.
+        let dir = TempDir::new().unwrap();
+        let path = Config::config_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[identity]\nkind = \"ai\"\n\n[checkpoint]\nkeep_checkpoints = 7\nname = \"custom\"\n\n\
+             [models.concierge]\nprovider = \"ollama\"\nname = \"gemma4:e4b-mlx\"\n\n\
+             [trace]\nverbosity = 2\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config::load_from_project_root(dir.path()).unwrap();
+        cfg.brain.active_model = Some("gemma4:e4b-mlx".to_string());
+        cfg.save_to_project_root(dir.path()).unwrap();
+
+        let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // Our change landed, and a section we do model kept its value…
+        assert_eq!(
+            saved["brain"]["active_model"].as_str(),
+            Some("gemma4:e4b-mlx")
+        );
+        assert_eq!(saved["identity"]["kind"].as_str(), Some("ai"));
+        // …sections we don't model survived…
+        assert_eq!(
+            saved["models"]["concierge"]["name"].as_str(),
+            Some("gemma4:e4b-mlx")
+        );
+        assert_eq!(saved["trace"]["verbosity"].as_integer(), Some(2));
+        // …and so did a key we don't model inside a section we do (the merge is per key).
+        assert_eq!(saved["checkpoint"]["name"].as_str(), Some("custom"));
+        assert_eq!(
+            saved["checkpoint"]["keep_checkpoints"].as_integer(),
+            Some(7)
+        );
+        // The result still loads as our typed config.
+        let reloaded = Config::load_from_project_root(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.brain.active_model.as_deref(),
+            Some("gemma4:e4b-mlx")
+        );
+        assert_eq!(reloaded.checkpoint.keep_checkpoints, 7);
     }
 
     #[test]

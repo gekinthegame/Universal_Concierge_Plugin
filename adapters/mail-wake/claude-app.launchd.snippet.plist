@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>concierge.mail-waker.clapp.your-project</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string><string>/path/to/UCP/adapters/mail-wake/wake.py</string><string>watch</string><string>claude-app</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CONCIERGE_AGENT</key><string>clapp</string>
+    <key>CONCIERGE_ROOM</key><string>coord/your-project</string>
+    <key>CONCIERGE_BIN</key><string>/path/to/concierge-plugin</string>
+    <key>CONCIERGE_WAKE_WINDOW</key><string>words in the Claude window's title</string>
+    <key>CONCIERGE_WAKE_IDLE</key><string>120</string>
+    <key>CONCIERGE_WAKE_GAP</key><string>600</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardErrorPath</key><string>/path/to/home/.concierge/wake/clapp-waker.log</string>
+</dict>
+</plist>

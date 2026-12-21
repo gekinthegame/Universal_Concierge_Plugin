@@ -145,9 +145,67 @@ fn main() -> Result<()> {
     }
 }
 
+/// A command that only reads the store.
+fn only_reads(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Get { .. }
+            | Cmd::GetMany
+            | Cmd::Reachable
+            | Cmd::Resolve { .. }
+            | Cmd::Ls
+            | Cmd::Cat { .. }
+    )
+}
+
+/// A store that Concierge's own programs write to carries this marker (see
+/// `concierge-core`'s `store_lock.rs`). They may keep the names in an index this
+/// program does not read. So this program changes nothing in such a store.
+const MANAGED_MARKER: &str = ".name-authority";
+
+/// The store's two lock files, held exclusively: Concierge's programs take the same
+/// two (the same names, the same order) around every name write and every clean-up,
+/// so while this is held none of them is part-way through one, and none can start.
+struct StoreTurn {
+    _cleanup: std::fs::File,
+    _names: std::fs::File,
+}
+
+/// Take the store's turn for a command that changes it, and only then look for the
+/// marker: a Concierge program that is claiming the store at this moment holds one of
+/// these locks until its marker is written, so the look cannot come too early.
+fn take_turn(store: &std::path::Path) -> Result<StoreTurn> {
+    std::fs::create_dir_all(store)?;
+    let open = |name: &str| -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(store.join(name))?;
+        file.lock()?;
+        Ok(file)
+    };
+    let turn = StoreTurn {
+        _cleanup: open(".gc.lock")?,
+        _names: open(".names.lock")?,
+    };
+    if store.join(MANAGED_MARKER).exists() {
+        anyhow::bail!(
+            "this store is managed by Concierge (it carries {MANAGED_MARKER}); `mem` only reads it. \
+             Nothing was changed. Use concierge-plugin to change it."
+        );
+    }
+    Ok(turn)
+}
+
 fn run_command(cmd: Cmd) -> Result<()> {
     let cfg = Config::load()?;
     trace::set_verbosity(cfg.trace.verbosity);
+    let names_path = cfg.names_path();
+    let _turn = match names_path.parent() {
+        Some(store) if !only_reads(&cmd) => Some(take_turn(store)?),
+        _ => None,
+    };
 
     let blocks = LocalBlocks::new(cfg.blocks_dir());
     let names = NameIndex::load(cfg.names_path())?;
@@ -429,6 +487,7 @@ fn run_command(cmd: Cmd) -> Result<()> {
             let policy = RetentionPolicy {
                 keep_checkpoints: keep.unwrap_or(cfg.checkpoint.keep_checkpoints) as usize,
                 checkpoint_name: cfg.checkpoint.name.clone(),
+                settle: mem::gc::SETTLE,
             };
             let report = store.gc(&policy)?;
             println!(

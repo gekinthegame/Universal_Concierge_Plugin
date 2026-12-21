@@ -121,7 +121,7 @@ fn set_private_perms(path: &Path) {
 #[cfg(not(unix))]
 fn set_private_perms(_path: &Path) {}
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -130,7 +130,7 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err("odd-length hex".to_string());
     }

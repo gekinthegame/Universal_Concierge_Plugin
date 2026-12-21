@@ -1,0 +1,10 @@
+# Default rustfmt style for the workspace.
+#
+# `ignore` keeps `cargo fmt`/`--check` out of the vendored/reference trees that live inside
+# this directory but carry their own (or upstream) style — notably the turbovec path-dep,
+# which became reachable by `cargo fmt --all` once it was added as a dependency. We don't
+# reformat vendored code to our style.
+ignore = [
+    "turbovec-main",
+    "DiskANN-main",
+]

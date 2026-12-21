@@ -60,9 +60,28 @@ pub(crate) fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -
     }
 }
 
+/// Run `work` while holding the exclusive lock that guards `path`. The lock is the
+/// same advisory file lock JSON state uses, so it also serializes separate processes
+/// (each harness runs its own MCP server against one store).
+pub(crate) fn with_lock<R>(path: &Path, work: impl FnOnce() -> Result<R>) -> Result<R> {
+    let _lock = StateLock::acquire(path)?;
+    work()
+}
+
 pub(crate) fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let _lock = StateLock::acquire(path)?;
     save_json_unlocked(path, value)
+}
+
+/// Write `value` to `path` only when no file is there yet. `false` when one was,
+/// and it is left as it is.
+pub(crate) fn create_json<T: Serialize>(path: &Path, value: &T) -> Result<bool> {
+    let _lock = StateLock::acquire(path)?;
+    if path.exists() {
+        return Ok(false);
+    }
+    save_json_unlocked(path, value)?;
+    Ok(true)
 }
 
 pub(crate) fn update_json<T, R>(path: &Path, update: impl FnOnce(&mut T) -> Result<R>) -> Result<R>

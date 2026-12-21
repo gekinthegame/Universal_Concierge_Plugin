@@ -2,7 +2,7 @@ name: Release
 
 # Evergreen release: EVERY push to `main` rebuilds the Concierge binaries for
 # each OS/arch and overwrites the single mutable
-# `v0.1.3` release that `install.sh` / `install.ps1` download. No tag command —
+# `v0.1.4` release that `install.sh` / `install.ps1` download. No tag command —
 # pushing your commits is all it takes; the page is never stale relative to main.
 # (A failed build leaves the prior assets up — watch the Actions tab for a red X.)
 
@@ -81,8 +81,12 @@ jobs:
               print(f"UCP_RULES_IPNS={os.environ['RULES_IPNS'].strip()}")
           PY
 
+      - name: Install OpenBLAS for Linux vector index
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+
       - name: Build (release)
-        run: cargo build --release --locked -p concierge-plugin -p concierge-kernel --target ${{ matrix.target }}
+        run: cargo build --release --locked -p concierge-plugin -p concierge-kernel -p concierge-resident --target ${{ matrix.target }}
 
       - name: Package (unix)
         if: runner.os != 'Windows'
@@ -92,6 +96,7 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/concierge-plugin" "$stage/"
           cp "target/${{ matrix.target }}/release/concierge-kernel" "$stage/"
+          cp "target/${{ matrix.target }}/release/concierge-resident" "$stage/"
           cp README.md "$stage/" 2>/dev/null || true
           tar -czf "${{ matrix.asset }}.tar.gz" "$stage"
 
@@ -103,6 +108,7 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/concierge-plugin.exe" "$stage/"
           cp "target/${{ matrix.target }}/release/concierge-kernel.exe" "$stage/"
+          cp "target/${{ matrix.target }}/release/concierge-resident.exe" "$stage/"
           cp README.md "$stage/" 2>/dev/null || true
           7z a "${{ matrix.asset }}.zip" "$stage" >/dev/null
 
@@ -139,7 +145,10 @@ jobs:
           lipo -create -output concierge-kernel \
             concierge-plugin-macos-arm64/concierge-kernel \
             concierge-plugin-macos-x64/concierge-kernel
-          bash packaging/macos/build-dmg.sh concierge-plugin crates/gui/src/logo.png "Universal-Concierge-macos.dmg" concierge-kernel
+          lipo -create -output concierge-resident \
+            concierge-plugin-macos-arm64/concierge-resident \
+            concierge-plugin-macos-x64/concierge-resident
+          bash packaging/macos/build-dmg.sh concierge-plugin crates/gui/src/logo.png "Universal-Concierge-macos.dmg" concierge-kernel concierge-resident
 
       - uses: actions/upload-artifact@v4
         with:
@@ -167,6 +176,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "unpacked/concierge-plugin-windows-x64/concierge-plugin.exe" "$stage/"
           Copy-Item "unpacked/concierge-plugin-windows-x64/concierge-kernel.exe" "$stage/"
+          Copy-Item "unpacked/concierge-plugin-windows-x64/concierge-resident.exe" "$stage/"
           Copy-Item "packaging/windows/concierge.iss" "$stage/"
           Copy-Item "packaging/windows/launch.vbs" "$stage/"
 
@@ -202,10 +212,10 @@ jobs:
       # Point the evergreen tag at the commit we just built, so the release page and
       # `releases/latest` reflect main. A GITHUB_TOKEN push does not re-trigger this
       # workflow (no recursion), and we only trigger on `main` pushes anyway.
-      - name: Point v0.1.3 at this commit
+      - name: Point v0.1.4 at this commit
         run: |
-          git tag -f v0.1.3
-          git push -f origin v0.1.3
+          git tag -f v0.1.4
+          git push -f origin v0.1.4
 
       - uses: actions/download-artifact@v4
         with:
@@ -252,13 +262,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.3
-          name: v0.1.3
+          tag_name: v0.1.4
+          name: v0.1.4
           make_latest: true
           files: dist/*
           generate_release_notes: true
           body: |
-            ## Universal Concierge Plugin — v0.1.3 (evergreen · built from `${{ github.sha }}`)
+            ## Universal Concierge Plugin — v0.1.4 (evergreen · built from `${{ github.sha }}`)
 
             A self-contained install: no separate `mem`, database, or cloud. Kubo/IPFS
             is optional (only for publishing/the Sidekick). The app captures and

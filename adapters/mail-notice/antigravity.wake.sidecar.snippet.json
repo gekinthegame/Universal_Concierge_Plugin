@@ -1,0 +1,12 @@
+{
+  "display_name": "Concierge mail waker",
+  "description": "Starts a turn for the agent when new Concierge mail arrives in one room.",
+  "command": "python3",
+  "args": ["/path/to/UCP/adapters/mail-notice/wake.py", "watch", "antigravity"],
+  "restart_policy": "always",
+  "env": {
+    "CONCIERGE_AGENT": "ag",
+    "CONCIERGE_ROOM": "coord/your-project",
+    "CONCIERGE_BIN": "/path/to/concierge-plugin"
+  }
+}

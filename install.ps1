@@ -71,6 +71,14 @@ try {
   Copy-Item $kernelExe (Join-Path $dest "concierge-kernel.exe") -Force
   Write-Host "Installed -> $dest\concierge-plugin.exe"
   Write-Host "Installed -> $dest\concierge-kernel.exe"
+  # Residents (on-node desks) - present in releases from Sep 2026 on; older archives lack it.
+  $residentExe = Join-Path $tmp "$asset\concierge-resident.exe"
+  if (Test-Path $residentExe) {
+    Copy-Item $residentExe (Join-Path $dest "concierge-resident.exe") -Force
+    Write-Host "Installed -> $dest\concierge-resident.exe"
+  } else {
+    Write-Host "note: this release has no concierge-resident.exe; residents stay off until a newer release."
+  }
 
   # Connect to Claude Code as an MCP server (best-effort).
   Write-Host ""

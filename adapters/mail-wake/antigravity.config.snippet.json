@@ -1,0 +1,5 @@
+{
+  "sidecars": {
+    "concierge-mail-waker": { "enabled": true, "projectId": "the-antigravity-project-id", "schemaVersion": 1 }
+  }
+}

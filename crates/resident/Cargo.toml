@@ -1,0 +1,20 @@
+[package]
+name = "concierge-resident"
+description = "Concierge resident — a supervised AI worker process that lives in the Homestead (Phase 2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "concierge-resident"
+path = "src/main.rs"
+
+[dependencies]
+# The resident stays a small, independently-restartable process (own args, no
+# kernel/core crate). It links `mem` for the Desk: running an agent task as a real
+# Concierge session turn (local LLM + content-addressed memory) — AI-partner P2.
+mem = { path = "../mem" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -2,13 +2,14 @@
 # Assemble Concierge.app (from built Concierge binaries + a logo) and
 # package it as a drag-to-Applications .dmg. macOS only (uses sips/iconutil/hdiutil).
 #
-#   packaging/macos/build-dmg.sh <plugin-binary> <logo.png> <out.dmg> [kernel-binary]
+#   packaging/macos/build-dmg.sh <plugin-binary> <logo.png> <out.dmg> [kernel-binary] [resident-binary]
 set -euo pipefail
 
-BIN="${1:?usage: build-dmg.sh <plugin-binary> <logo.png> <out.dmg> [kernel-binary]}"
+BIN="${1:?usage: build-dmg.sh <plugin-binary> <logo.png> <out.dmg> [kernel-binary] [resident-binary]}"
 LOGO="${2:?missing logo png}"
 OUT="${3:?missing output .dmg}"
 KERNEL="${4:-}"
+RESIDENT="${5:-}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 APP="Concierge.app"
@@ -26,6 +27,11 @@ chmod +x "$APP/Contents/MacOS/concierge-plugin"
 if [ -n "$KERNEL" ]; then
   cp "$KERNEL" "$APP/Contents/MacOS/concierge-kernel"
   chmod +x "$APP/Contents/MacOS/concierge-kernel"
+fi
+# The resident (the kernel spawns it from beside itself — no resident, no desk).
+if [ -n "$RESIDENT" ]; then
+  cp "$RESIDENT" "$APP/Contents/MacOS/concierge-resident"
+  chmod +x "$APP/Contents/MacOS/concierge-resident"
 fi
 
 # ── icon (from the logo) ─────────────────────────────────────────────────────

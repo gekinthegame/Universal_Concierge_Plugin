@@ -105,6 +105,10 @@ pub struct ModelConfig {
     pub provider: String,
     pub host: String,
     pub name: String,
+    /// Name of the environment variable holding the API key for cloud providers
+    /// (never stores the secret itself).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 impl Default for ModelConfig {
@@ -113,6 +117,7 @@ impl Default for ModelConfig {
             provider: "ollama".to_string(),
             host: "http://localhost:11434".to_string(),
             name: "llama3.2".to_string(),
+            api_key_env: None,
         }
     }
 }
@@ -269,5 +274,25 @@ mod tests {
     fn require_errors_when_env_var_is_unset() {
         let cfg = Config::default();
         assert!(cfg.require("MEM_DEFINITELY_UNSET_VAR_XYZ").is_err());
+    }
+
+    #[test]
+    fn model_config_parses_optional_api_key_env_for_cloud_planner() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[models.concierge]\nprovider = \"anthropic\"\nhost = \"https://api.anthropic.com\"\nname = \"claude-sonnet\"\napi_key_env = \"MY_ANTHROPIC_KEY\"\n\n[models.worker]\nprovider = \"ollama\"\nname = \"gemma4:e4b-mlx\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(&path).unwrap();
+        assert_eq!(cfg.models.concierge().provider, "anthropic");
+        assert_eq!(
+            cfg.models.concierge().api_key_env.as_deref(),
+            Some("MY_ANTHROPIC_KEY")
+        );
+        let worker = cfg.models.role("worker").unwrap();
+        assert_eq!(worker.provider, "ollama");
+        assert_eq!(worker.api_key_env, None);
     }
 }

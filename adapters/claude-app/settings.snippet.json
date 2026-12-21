@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "concierge": {
+      "command": "concierge-plugin",
+      "args": ["mcp", "serve", "--write"]
+    }
+  }
+}

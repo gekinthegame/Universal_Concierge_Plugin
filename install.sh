@@ -12,6 +12,7 @@ set -eu
 REPO="${CONCIERGE_REPO:-gekinthegame/Universal_Concierge_Plugin}"
 BIN="concierge-plugin"
 KERNEL_BIN="concierge-kernel"
+RESIDENT_BIN="concierge-resident"   # the kernel spawns residents from beside itself
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 
 # ── detect platform ─────────────────────────────────────────────────────────
@@ -114,6 +115,16 @@ if install -m 0755 "$kernel_src" "$PREFIX/$KERNEL_BIN" 2>/dev/null; then :; else
 fi
 echo "Installed → $PREFIX/$BIN"
 echo "Installed → $PREFIX/$KERNEL_BIN"
+# Residents (on-node desks) — present in releases from Sep 2026 on; older archives lack it.
+resident_src="$tmp/${asset}/${RESIDENT_BIN}"
+if [ -f "$resident_src" ]; then
+  if install -m 0755 "$resident_src" "$PREFIX/$RESIDENT_BIN" 2>/dev/null; then :; else
+    cp "$resident_src" "$PREFIX/$RESIDENT_BIN" && chmod 0755 "$PREFIX/$RESIDENT_BIN"
+  fi
+  echo "Installed → $PREFIX/$RESIDENT_BIN"
+else
+  echo "note: this release has no ${RESIDENT_BIN}; residents (on-node desks) stay off until a newer release."
+fi
 
 # ── connect to Claude Code as an MCP server (best-effort) ────────────────────
 echo

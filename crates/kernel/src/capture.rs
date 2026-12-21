@@ -22,7 +22,8 @@ pub fn spawn_all(state: Arc<KernelState>) {
     spawn_cline_capture(Arc::clone(&state));
     spawn_cursor_capture(Arc::clone(&state));
     spawn_opendevin_capture(Arc::clone(&state));
-    spawn_copilot_capture(state);
+    spawn_copilot_capture(Arc::clone(&state));
+    spawn_claude_app_capture(state);
 }
 
 fn flag_path(mem: &MemCli, flag: &str) -> Option<PathBuf> {
@@ -223,4 +224,11 @@ harness_capture!(
     concierge_adapter_copilot::capture_once,
     concierge_adapter_copilot::seed_lens,
     52
+);
+harness_capture!(
+    "capture-claude-app",
+    spawn_claude_app_capture,
+    concierge_adapter_claude_app::capture_once,
+    concierge_adapter_claude_app::seed_lens,
+    58
 );

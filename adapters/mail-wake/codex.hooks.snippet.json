@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "CONCIERGE_AGENT=codex CONCIERGE_ROOM=coord/your-project CONCIERGE_WAKE_PROJECT=/path/to/your-project python3 /path/to/UCP/adapters/mail-wake/wake.py remember codex", "timeout": 10 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "CONCIERGE_AGENT=codex CONCIERGE_ROOM=coord/your-project CONCIERGE_WAKE_PROJECT=/path/to/your-project python3 /path/to/UCP/adapters/mail-wake/wake.py remember codex", "timeout": 10 }] }
+    ]
+  }
+}

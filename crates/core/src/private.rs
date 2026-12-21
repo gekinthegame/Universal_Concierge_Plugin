@@ -116,12 +116,38 @@ pub struct RecoveredPrivate {
     pub blocks: Vec<(String, Vec<u8>)>,
 }
 
+impl RecoveredPrivate {
+    /// Decode the plaintext root as a typed mem blob and parse that blob's payload
+    /// as JSON when it matches the expected media type. Private-land publication
+    /// stores the package this way before encrypting it.
+    pub fn plaintext_root_blob_json(&self, media_type: &str) -> Option<serde_json::Value> {
+        self.blocks
+            .iter()
+            .find(|(cid, _)| cid == &self.plaintext_root)
+            .and_then(|(_, bytes)| {
+                let record = mem::node::decode(bytes).ok()?;
+                let mem::node::Node::Blob(blob) = record.body else {
+                    return None;
+                };
+                if blob.media_type.as_deref() != Some(media_type) {
+                    return None;
+                }
+                serde_json::from_slice::<serde_json::Value>(&blob.bytes).ok()
+            })
+    }
+}
+
 /// Owner-only metadata for a ciphertext graph. No capability key material lives
 /// here, so a locked-vault device can safely relay the exact ciphertext manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrivateConversion {
     pub plaintext_root: String,
     pub ciphertext_root: String,
+    /// Previous ciphertext roots for this plaintext. Kept so signed Homestead
+    /// portal manifests that still point at an old root can resolve to the
+    /// latest rotated root without mutating the signed manifest.
+    #[serde(default)]
+    pub previous_ciphertext_roots: Vec<String>,
     #[serde(default)]
     pub ciphertext_manifest: Vec<String>,
     #[serde(default)]
@@ -344,6 +370,7 @@ impl MemCli {
         let conversion = PrivateConversion {
             plaintext_root: current.source.root.0.clone(),
             ciphertext_root: tree.root.cid.clone(),
+            previous_ciphertext_roots: Vec::new(),
             ciphertext_manifest: ciphertext_manifest.clone(),
             destination_namespace: reviewed.destination_namespace.clone(),
             recipients: reviewed.recipients.clone(),
@@ -429,9 +456,18 @@ impl MemCli {
         // Seal the new owner capability and record the new generation.
         self.add_capability_to_vault_unlocked(&new_tree.root, password)?;
         let capability_epoch = old_conversion.capability_epoch.saturating_add(1);
+        let mut previous_ciphertext_roots = old_conversion.previous_ciphertext_roots.clone();
+        if !previous_ciphertext_roots
+            .iter()
+            .any(|root| root == ciphertext_root)
+        {
+            previous_ciphertext_roots.push(ciphertext_root.to_string());
+        }
+        previous_ciphertext_roots.retain(|root| root != &new_tree.root.cid);
         let new_conversion = PrivateConversion {
             plaintext_root: old_conversion.plaintext_root.clone(),
             ciphertext_root: new_tree.root.cid.clone(),
+            previous_ciphertext_roots,
             ciphertext_manifest: new_tree
                 .blocks
                 .iter()
@@ -622,6 +658,25 @@ impl MemCli {
             .map(|entry| entry.ciphertext_root))
     }
 
+    /// Resolve a private portal root to the current ciphertext root. Current roots
+    /// resolve to themselves; previous rotated roots resolve to the latest root for
+    /// the same plaintext so immutable signed portal manifests remain usable after
+    /// a local revoke/rotation.
+    pub fn current_private_root(&self, ciphertext_root: &str) -> Result<Option<String>> {
+        Ok(self.private_conversions()?.into_iter().find_map(|entry| {
+            if entry.ciphertext_root == ciphertext_root
+                || entry
+                    .previous_ciphertext_roots
+                    .iter()
+                    .any(|previous| previous == ciphertext_root)
+            {
+                Some(entry.ciphertext_root)
+            } else {
+                None
+            }
+        }))
+    }
+
     fn record_private_conversion_unlocked(&self, conversion: PrivateConversion) -> Result<()> {
         let mut entries = self.private_conversions()?;
         entries.retain(|entry| entry.plaintext_root != conversion.plaintext_root);
@@ -680,6 +735,25 @@ impl MemCli {
         self.verify_password_unlocked(password)?;
         let cap = self.find_capability_unlocked(ciphertext_root, password)?;
         self.read_private_with_capability(&PrivateCapability::from_capability(&cap.to_read_only()))
+    }
+
+    /// Issue a read-only bearer capability for a private graph the owner already
+    /// holds. This is the Consent Gate's "approve a visitor" step expressed at the
+    /// capability layer: the owner unseals their own vault entry (password-gated)
+    /// and hands the resulting bearer key to an approved reader, who can then
+    /// [`read_private_with_capability`] *without* the owner password. Revoking is a
+    /// [`rotate_private_capability`], after which this old bearer key no longer
+    /// opens the re-rooted graph. The key never touches a receipt, DAG node, or
+    /// sync record — it is returned to the caller and nowhere else.
+    pub fn issue_private_read_capability(
+        &self,
+        ciphertext_root: &str,
+        password: &str,
+    ) -> Result<PrivateCapability> {
+        let _policy_lock = self.policy_lock()?;
+        self.verify_password_unlocked(password)?;
+        let cap = self.find_capability_unlocked(ciphertext_root, password)?;
+        Ok(PrivateCapability::from_capability(&cap.to_read_only()))
     }
 
     /// Decrypt a received share using its bearer capability. This never grants
@@ -894,10 +968,8 @@ mod tests {
 
         // Rotate: re-encrypt under fresh keys at the next capability epoch.
         let rotation = mem.rotate_private_capability(&old_root, "pw").unwrap();
-        assert_ne!(
-            rotation.new_ciphertext_root, old_root,
-            "rotation re-roots under fresh keys"
-        );
+        let new_root = rotation.new_ciphertext_root.clone();
+        assert_ne!(new_root, old_root, "rotation re-roots under fresh keys");
         assert_eq!(
             rotation.capability_epoch, 1,
             "the capability epoch advanced"
@@ -934,7 +1006,15 @@ mod tests {
             .private_conversions()
             .unwrap()
             .iter()
-            .any(|c| c.ciphertext_root == rotation.new_ciphertext_root && c.capability_epoch == 1));
+            .any(|c| c.ciphertext_root == new_root && c.capability_epoch == 1));
+        let current = mem
+            .private_conversions()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.ciphertext_root == new_root)
+            .unwrap();
+        assert!(current.previous_ciphertext_roots.contains(&old_root));
+        assert_eq!(mem.current_private_root(&old_root).unwrap(), Some(new_root));
     }
 
     #[test]
@@ -955,6 +1035,46 @@ mod tests {
             read_key: [7; 32],
         };
         assert!(mem.read_private_with_capability(&wrong).is_err());
+    }
+
+    #[test]
+    fn consent_gate_issue_lets_a_visitor_pass_and_rotation_revokes_it() {
+        // The Phase 5 portal handshake at the capability layer: a private door is
+        // ciphertext until the owner approves; approval issues a bearer key the
+        // visitor uses without the owner password; revoking (rotation) re-locks it.
+        let (_dir, mem, _) = store();
+        let root = mem
+            .convert_and_share_private(&reviewed(&mem), "pw")
+            .unwrap()
+            .conversion
+            .ciphertext_root;
+
+        // Issuing the bearer key requires the owner password — a visitor cannot self-issue.
+        assert!(mem.issue_private_read_capability(&root, "wrong").is_err());
+
+        // Owner approves the visitor at the door: issue a read-only bearer key.
+        let bearer = mem.issue_private_read_capability(&root, "pw").unwrap();
+        assert_eq!(bearer.ciphertext_root, root);
+
+        // The visitor walks through with the bearer key alone (no owner password).
+        let entered = mem.read_private_with_capability(&bearer).unwrap();
+        assert!(entered.blocks.iter().any(|(_, b)| b
+            .windows(b"WETLANDS-CLASSIFIED".len())
+            .any(|w| w == b"WETLANDS-CLASSIFIED")));
+
+        // Revoke = rotate. The door re-locks: the visitor's old bearer key cannot
+        // open the freshly re-rooted graph.
+        let rotation = mem.rotate_private_capability(&root, "pw").unwrap();
+        let new_root_bytes = mem
+            .read_block(&Cid(rotation.new_ciphertext_root.clone()))
+            .unwrap();
+        assert!(
+            matches!(
+                concierge_crypto::open_node(&bearer.to_capability(), &new_root_bytes),
+                Err(concierge_crypto::CryptoError::CidMismatch)
+            ),
+            "after revoke, the visitor's old bearer key is locked out of the new root",
+        );
     }
 
     #[test]

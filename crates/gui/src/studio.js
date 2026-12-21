@@ -6,7 +6,7 @@
 // its files in the editor
 // (saves straight to disk), and the preview always renders the live website. No more
 // separate Write vs Folder modes — writing IS editing the open folder.
-const cv = { token: null, folder: null, pending: "", name: "", mtime: 0, poll: null, viewing: false, file: "index.html", collapsed: new Set(), lastFiles: [], lastHasIndex: false };
+const cv = { token: null, folder: null, pending: "", name: "", mtime: 0, poll: null, viewing: false, file: "index.html", collapsed: new Set(), lastFiles: [], lastHasIndex: false, lastPublish: null, publishedByName: new Map(), domainAfterPublish: false };
 function cvStatus(t) { const el = byId("cv-status"); if (el) el.textContent = t; }
 // Ask for the store password in a popup (used right before egress actions —
 // publish / pin). Resolves to the entered string, or null if cancelled.
@@ -34,6 +34,7 @@ function promptPassword(message) {
 }
 function randId() { return Math.random().toString(36).slice(2, 10); }
 function cvBasename(p) { return (p || "").replace(/\/+$/, "").split("/").pop() || ""; }
+function cvShortCid(cid) { return cid ? String(cid).slice(0, 12) + "..." + String(cid).slice(-5) : "none"; }
 
 // The preview always shows the live folder render; a fresh cache-buster on every
 // refresh so edits (yours or the AI's) appear immediately.
@@ -217,6 +218,13 @@ async function cvPublish(platform = "ipfs") {
   notice("Publishing to " + platform.toUpperCase() + "…");
   logSystem("studio · publishing " + name + " to " + platform, "ok");
   const res = await postJson("/api/site/publish", { review_token: review.review_token, password });
+  cv.lastPublish = {
+    name,
+    platform,
+    url: res.url || "",
+    ipns: res.ipns || "",
+    cid: res.cid || "",
+  };
   if (res.url) {
     logSystem("studio · live at " + (res.ipns || res.url), "ok");
     if (res.ipns) cv.lastIpns = res.ipns;
@@ -235,12 +243,17 @@ async function cvPublish(platform = "ipfs") {
         }
       } catch (e) {}
     } else {
-      notice("Published — live at " + res.url);
+      notice(cvPublishDoneNotice(platform, res.url));
     }
   } else {
     notice("Publishing initiated for " + platform.toUpperCase() + ". Check your dashboard.");
   }
   await cvLoadSites();
+  if (cv.domainAfterPublish && (res.url || res.ipns || res.cid)) {
+    cv.domainAfterPublish = false;
+    const context = cvDomainContext();
+    if (context && !context.needs_publish) await cvOpenDomainSetup(context);
+  }
 }
 
 // ── Reachability instructions popup: shown after publish when a shared link won't
@@ -292,9 +305,55 @@ async function cvLoadMcp() {
 }
 async function cvLoadSites() {
   await cvLoadMcp();
-  let data; try { data = await getJson("/api/sites"); } catch (e) { return; }
+  let data; try { data = await getJson("/api/sites"); } catch (e) { data = {}; }
   cv.sites = data.sites || [];
+  await cvLoadPublishCheckpoints();
   cvUpdateDomain();
+}
+function cvInferPublishPlatform(url, ipns) {
+  if (ipns) return "ipfs";
+  const host = (url || "").replace(/^https?:\/\//, "").split("/")[0].toLowerCase();
+  if (host.endsWith(".pages.dev")) return "cloudflare";
+  if (host.endsWith(".vercel.app")) return "vercel";
+  if (host.endsWith(".netlify.app")) return "netlify";
+  if (host.endsWith(".web.app") || host.endsWith(".firebaseapp.com")) return "firebase";
+  if (host.endsWith(".github.io")) return "github";
+  return "ipfs";
+}
+function cvIsDefaultPublishUrl(platform, url) {
+  const host = (url || "").replace(/^https?:\/\//, "").split("/")[0].toLowerCase();
+  return (platform === "cloudflare" && host.endsWith(".pages.dev"))
+    || (platform === "vercel" && host.endsWith(".vercel.app"))
+    || (platform === "netlify" && host.endsWith(".netlify.app"))
+    || (platform === "firebase" && (host.endsWith(".web.app") || host.endsWith(".firebaseapp.com")))
+    || (platform === "github" && host.endsWith(".github.io"));
+}
+function cvPublishDoneNotice(platform, url) {
+  if (cvIsDefaultPublishUrl(platform, url)) {
+    return "Published at " + url + ". Use Connect domain to serve your custom domain from this deployment.";
+  }
+  return "Published — live at " + url;
+}
+async function cvLoadPublishCheckpoints() {
+  let data; try { data = await getJson("/api/site/checkpoints"); } catch (e) { return; }
+  const byName = new Map();
+  (data.checkpoints || []).forEach(c => {
+    const site = (c.site || "").trim();
+    const key = site.toLowerCase();
+    if (!key || byName.has(key)) return;
+    const ipns = c.ipns || "";
+    const url = ipns ? ("https://ipfs.io/ipns/" + ipns + "/") : (c.url || "");
+    const cid = c.cid || "";
+    if (!url && !ipns && !cid) return;
+    byName.set(key, {
+      name: site,
+      platform: cvInferPublishPlatform(url, ipns),
+      url,
+      ipns,
+      cid,
+    });
+  });
+  cv.publishedByName = byName;
 }
 // Show the actual IPFS address the site publishes to. A site lives at a stable
 // IPNS name (k51…): /ipns/<k51> on any gateway, or <k51>.ipns.dweb.link. The human
@@ -302,10 +361,87 @@ async function cvLoadSites() {
 // published site already matches the typed name, show its REAL address.
 const CV_EXAMPLE_IPNS = "k51qzi5uqu5dlvj2baxnqndepeb86cbk3ng7n3i46uzyxzyqj2xjonzllnv0v8";
 function cvIpnsShort(k) { return k.length > 22 ? k.slice(0, 14) + "…" + k.slice(-4) : k; }
+function cvDraftDomainContext(name) {
+  const draftName = (name || cv.name || cvBasename(cv.folder || cv.pending || "")).trim();
+  if (!draftName) return null;
+  if (!cv.folder && !cv.token && !byId("cv-src").value.trim()) return null;
+  return {
+    name: draftName,
+    platform: "ipfs",
+    url: "",
+    ipns: "",
+    cid: "",
+    needs_publish: true,
+  };
+}
+function cvDomainContext(match) {
+  const name = (cv.name || "").trim();
+  if (match && match.ipns) {
+    return {
+      name: match.name || name,
+      platform: "ipfs",
+      url: "https://ipfs.io/ipns/" + match.ipns + "/",
+      ipns: match.ipns,
+      cid: match.cid || "",
+    };
+  }
+  const last = cv.lastPublish;
+  if (last) {
+    const sameName = !name || (last.name || "").toLowerCase() === name.toLowerCase();
+    if (sameName && (last.url || last.ipns || last.cid)) return last;
+  }
+  const recovered = name ? cv.publishedByName.get(name.toLowerCase()) : null;
+  if (recovered) return recovered;
+  return cvDraftDomainContext(name);
+}
+function cvAppendDomainButton(el, context) {
+  if (!context) return;
+  const btn = node("button", "cv-copy cv-domain-connect", "Connect domain");
+  btn.title = context.needs_publish ? "Publish this site first, then connect a custom domain" : "Review custom-domain DNS and hosting changes";
+  btn.addEventListener("click", () => safely(() => {
+    if (context.needs_publish) {
+      cv.domainAfterPublish = true;
+      notice("Publish this site first. After it has a live URL, Concierge will continue into domain setup.");
+      byId("publish-modal").style.display = "flex";
+      return;
+    }
+    return cvOpenDomainSetup(context);
+  }));
+  el.append(btn);
+}
+function cvCopyButton(text) {
+  const copy = node("button", "cv-copy", "Copy URL");
+  copy.title = "Copy URL to clipboard";
+  copy.onclick = () => {
+    navigator.clipboard.writeText(text).then(() => {
+      const old = copy.textContent; copy.textContent = "Copied!";
+      setTimeout(() => copy.textContent = old, 1500);
+    });
+  };
+  return copy;
+}
+const CV_DOMAIN_PROVIDER_FALLBACK = [
+  { id: "manual", label: "Other DNS provider" },
+  { id: "unstoppable", label: "Unstoppable Domains" },
+  { id: "godaddy", label: "GoDaddy" },
+  { id: "route53", label: "AWS Route 53" },
+  { id: "cloudflare", label: "Cloudflare DNS" },
+  { id: "porkbun", label: "Porkbun" },
+  { id: "namecheap", label: "Namecheap" },
+  { id: "digitalocean", label: "DigitalOcean DNS" },
+];
+async function cvDomainProviders() {
+  try {
+    const data = await getJson("/api/domain/providers");
+    if (Array.isArray(data.providers) && data.providers.length) return data.providers;
+  } catch (e) {}
+  return CV_DOMAIN_PROVIDER_FALLBACK;
+}
 function cvUpdateDomain() {
   const el = byId("cv-domain"); if (!el) return;
   const name = (cv.name || "").trim().toLowerCase();
   const match = (cv.sites || []).find(s => (s.name || "").toLowerCase() === name && s.ipns);
+  const context = cvDomainContext(match);
   clear(el);
   if (match) {
     const fullUrl = "https://ipfs.io/ipns/" + match.ipns + "/";
@@ -331,15 +467,24 @@ function cvUpdateDomain() {
       el.append(blink);
     }
 
-    const copy = node("button", "cv-copy", "Copy URL");
-    copy.title = "Copy full IPFS gateway URL to clipboard";
-    copy.onclick = () => {
-      navigator.clipboard.writeText(fullUrl).then(() => {
-        const old = copy.textContent; copy.textContent = "Copied!";
-        setTimeout(() => copy.textContent = old, 1500);
-      });
-    };
-    el.append(copy);
+    el.append(cvCopyButton(fullUrl));
+    cvAppendDomainButton(el, context);
+  } else if (context && context.url) {
+    const url = context.url;
+    el.classList.add("live");
+    el.append(document.createTextNode("✓ live at "));
+    const link = node("a", "cv-link", url.replace(/^https?:\/\//, ""));
+    link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.title = url;
+    el.append(link);
+    el.append(cvCopyButton(url));
+    if (cvIsDefaultPublishUrl(context.platform, url)) {
+      el.append(document.createTextNode("  ·  default host; use Connect domain for your custom domain"));
+    }
+    cvAppendDomainButton(el, context);
+  } else if (context && context.needs_publish) {
+    el.classList.remove("live");
+    el.append(document.createTextNode((name ? "“" + name + "”" : "your site") + " is not published yet — "));
+    cvAppendDomainButton(el, context);
   } else {
     el.classList.remove("live");
     el.append(document.createTextNode((name ? "“" + name + "”" : "your site") + " publishes to a permanent IPFS address — "));
@@ -348,6 +493,182 @@ function cvUpdateDomain() {
   }
 }
 cvUpdateDomain();
+
+async function cvOpenDomainSetup(context) {
+  const existing = byId("cv-domain-overlay"); if (existing) existing.remove();
+  const providers = await cvDomainProviders();
+  const overlay = node("div", "modal-overlay"); overlay.id = "cv-domain-overlay";
+  const card = node("div", "pform modal-card domain-card");
+  card.append(node("div", "modal-title", "Connect domain"));
+  const target = context.url || (context.ipns ? ("ipns://" + context.ipns + "/") : context.cid || "");
+  const summary = node("div", "review", (context.name || cv.name || "site") + " · " + (context.platform || "ipfs") + (target ? " · " + target : ""));
+  card.append(summary);
+
+  const domainInput = node("input", "input");
+  domainInput.type = "text";
+  domainInput.placeholder = "example.org";
+  domainInput.setAttribute("autocomplete", "off");
+  domainInput.style.cssText = "width:100%;box-sizing:border-box;margin:8px 0;";
+
+  const mode = node("select", "input");
+  mode.style.cssText = "width:100%;box-sizing:border-box;margin:0 0 8px;";
+  [
+    ["apex_www", "apex + www"],
+    ["apex", "apex only"],
+    ["www", "www only"],
+    ["subdomain", "this exact host"],
+  ].forEach(([value, label]) => {
+    const opt = node("option", "", label);
+    opt.value = value;
+    mode.append(opt);
+  });
+
+  const modeLabel = node("div", "domain-field-label", "Domain shape");
+  const provider = node("select", "input");
+  provider.style.cssText = "width:100%;box-sizing:border-box;margin:0 0 8px;";
+  const defaultProvider = (context.platform === "cloudflare" && providers.some(item => item.id === "cloudflare")) ? "cloudflare" : "manual";
+  providers.forEach(item => {
+    const opt = node("option", "", item.label || item.id);
+    opt.value = item.id || "manual";
+    if (opt.value === defaultProvider) opt.selected = true;
+    provider.append(opt);
+  });
+  const providerLabel = node("div", "domain-field-label", "Domain provider");
+
+  const reviewBox = node("div", "domain-review");
+  const actions = node("div", "modal-actions domain-actions");
+  const reviewBtn = node("button", "pbtn ckpt-load", "Review changes"); reviewBtn.type = "button";
+  const closeBtn = node("button", "pbtn", "Cancel"); closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => overlay.remove());
+  actions.append(reviewBtn, closeBtn);
+  card.append(domainInput, modeLabel, mode, providerLabel, provider, reviewBox, actions);
+  overlay.append(card);
+  overlay.addEventListener("click", e => { if (e.target === overlay) overlay.remove(); });
+  document.body.append(overlay);
+  setTimeout(() => domainInput.focus(), 30);
+
+  reviewBtn.addEventListener("click", async () => {
+    const domain = domainInput.value.trim();
+    if (!domain) { notice("Enter the domain first."); return; }
+    reviewBtn.disabled = true;
+    reviewBox.textContent = "Building reviewed domain plan...";
+    try {
+      const review = await postJson("/api/domain/plan", {
+        domain,
+        mode: mode.value,
+        domain_provider: provider.value,
+        platform: context.platform || "ipfs",
+        site_name: context.name || cv.name || "",
+        target_url: context.url || "",
+        ipns_name: context.ipns || "",
+        cid: context.cid || "",
+      });
+      cvRenderDomainReview(reviewBox, review);
+    } catch (error) {
+      const message = (error && error.message) || String(error);
+      clear(reviewBox);
+      reviewBox.append(node("div", "domain-summary", "Could not build domain plan: " + message));
+      notice("Domain review failed: " + message);
+    } finally {
+      reviewBtn.disabled = false;
+    }
+  });
+}
+
+function cvRenderDomainReview(box, review) {
+  const plan = review.plan || {};
+  clear(box);
+  const digest = plan.plan_digest ? plan.plan_digest.slice(0, 12) : "";
+  const provider = plan.domain_provider_info || {};
+  box.append(node("div", "domain-summary", (plan.domain || "domain") + " · " + (plan.platform || "platform") + " · " + (provider.label || plan.domain_provider || "DNS provider") + (digest ? " · " + digest : "")));
+  if (provider.label) {
+    const details = [];
+    if (provider.credential_hint) details.push(provider.credential_hint);
+    if (provider.docs_url) details.push(provider.docs_url);
+    if (provider.automation_status) details.push("status: " + provider.automation_status);
+    cvRenderDomainItems(box, "Provider", [{
+      title: provider.label,
+      detail: details.join(" · "),
+      auto: provider.automation_status === "dns_apply_available",
+    }]);
+  }
+  if (Array.isArray(plan.hosting_actions) && plan.hosting_actions.length) {
+    cvRenderDomainItems(box, "Hosting", plan.hosting_actions.map(action => ({
+      title: action.host + " · " + action.action,
+      detail: action.description,
+      auto: action.auto_apply,
+    })));
+  }
+  if (Array.isArray(plan.dns_changes) && plan.dns_changes.length) {
+    cvRenderDomainItems(box, "DNS", plan.dns_changes.map(change => ({
+      title: change.action + " " + change.type + " " + change.name,
+      detail: change.content + " · " + change.reason,
+      auto: change.auto_apply,
+    })));
+  }
+  if (Array.isArray(plan.warnings) && plan.warnings.length) {
+    cvRenderDomainItems(box, "Warnings", plan.warnings.map(warning => ({
+      title: warning.severity + " · " + warning.code,
+      detail: warning.message,
+      auto: false,
+    })));
+  }
+  if (Array.isArray(plan.manual_steps) && plan.manual_steps.length) {
+    cvRenderDomainItems(box, "Manual", plan.manual_steps.map(step => ({
+      title: step.title,
+      detail: step.detail,
+      auto: false,
+    })));
+  }
+  const canApply = plan.can_apply_dns || plan.can_apply_hosting;
+  const row = node("div", "modal-actions domain-actions");
+  const apply = node("button", "pbtn ckpt-load", canApply ? "Apply available changes" : "No automatic changes");
+  apply.type = "button";
+  apply.disabled = !canApply;
+  apply.addEventListener("click", () => safely(() => cvApplyDomainReview(review, box)));
+  row.append(apply);
+  box.append(row);
+}
+
+function cvRenderDomainItems(box, title, items) {
+  const section = node("div", "domain-section");
+  section.append(node("div", "domain-heading", title));
+  items.forEach(item => {
+    const row = node("div", "domain-change" + (item.auto ? " auto" : ""));
+    row.append(node("div", "domain-change-title", item.title));
+    row.append(node("div", "domain-change-detail", item.detail || ""));
+    section.append(row);
+  });
+  box.append(section);
+}
+
+async function cvApplyDomainReview(review, box) {
+  if (!window.confirm("Apply the reviewed hosting and DNS changes that Concierge marked automatic?")) return;
+  const password = await promptPassword("Enter your store password to apply the reviewed domain changes.");
+  if (password === null) return;
+  if (!password) { notice("Your store password is required to apply domain changes."); return; }
+  const res = await postJson("/api/domain/apply", {
+    review_token: review.review_token,
+    password,
+    acknowledge_dns: true,
+  });
+  clear(box);
+  const result = res.result || {};
+  box.append(node("div", "domain-summary", "Domain apply finished"));
+  cvRenderDomainItems(box, "Applied", (result.applied || []).map(change => ({
+    title: change.provider + " · " + change.action + " · " + change.host,
+    detail: change.message,
+    auto: true,
+  })));
+  if (Array.isArray(result.skipped) && result.skipped.length) {
+    cvRenderDomainItems(box, "Skipped", result.skipped.map(item => ({
+      title: item,
+      detail: "",
+      auto: false,
+    })));
+  }
+  notice("Domain apply finished. Provider validation and DNS propagation can still take time.");
+}
 
 // Studio publish checkpoints: every Publish snapshots the page (timestamped + its
 // stable /ipns/ address). Reopen any past version to edit and re-publish to the
@@ -563,6 +884,76 @@ byId("cv-publish").addEventListener("click", () => { byId("publish-modal").style
 byId("publish-close").addEventListener("click", () => { byId("publish-modal").style.display = "none"; });
 byId("publish-modal").addEventListener("click", e => { if (e.target === byId("publish-modal") || e.target.closest(".menu-item")) byId("publish-modal").style.display = "none"; });
 document.addEventListener("keydown", e => { if (e.key === "Escape" && byId("publish-modal").style.display === "flex") byId("publish-modal").style.display = "none"; });
+// Phase 4 — Publish as Land: a land IS a published site that also carries a signed
+// concierge-land.json. Build + sign the engine-neutral manifest, stamp it into the open
+// project folder, then hand off to the EXISTING consent-gated public or private publish
+// path. No new crypto: private land uses the private-node encrypted pin flow.
+function cvLandRenderer() {
+  // A Studio Game/3D project ships babylon.js at the root; otherwise treat it as 2D.
+  return (cv.lastFiles || []).includes("babylon.js") ? "babylon3d" : "phaser2d";
+}
+function cvLandRenderBlock(renderer) {
+  if (renderer === "babylon3d") {
+    return { babylon3d: { entry: "index.html", engine: "babylon.js", scene: "index.html" } };
+  }
+  return { phaser2d: { entry: "index.html", engine: "phaser.min.js", tilemap: "index.html" } };
+}
+async function cvPublishPrivateLand(name) {
+  await cvCaptureAnimationIfNeeded();
+  let hasIndex = cv.lastHasIndex;
+  if (cv.token) { try { hasIndex = (await getJson("/api/canvas/files?token=" + cv.token)).has_index; } catch (e) {} }
+  if (!hasIndex) { notice("Only lands with index.html can be published. Add a web entry point and try again."); return; }
+  const review = await postJson("/api/homestead/land/private-plan", { name: name, folder: cv.folder });
+  const plan = review.plan;
+  const summary = [
+    "Review exact private land publication",
+    "",
+    "Destination: " + plan.destination,
+    "Files: " + plan.manifest.length,
+    "Bytes: " + plan.total_bytes,
+    "Manifest SHA-256: " + plan.manifest_digest,
+    "",
+    "Only ciphertext will be kept hot on your private swarm. The read capability stays sealed in your local vault."
+  ].join("\n");
+  if (!window.confirm(summary)) return;
+  const password = await promptPassword("Enter your store password to encrypt and keep this land hot on your private swarm.");
+  if (password === null) return;
+  if (!password) { notice("Your store password is required to publish private land."); return; }
+  const res = await postJson("/api/homestead/land/private-publish", {
+    review_token: review.review_token,
+    password: password,
+    acknowledge_private: true,
+  });
+  notice("Private land encrypted as " + cvShortCid(res.ciphertext_root) + " and kept hot on your private swarm.");
+  logSystem("studio · private land ciphertext " + cvShortCid(res.ciphertext_root), "ok");
+}
+async function cvPublishAsLand() {
+  if (!cv.token) {
+    notice("Open or create a project first (click + New), then publish it as a land.");
+    return;
+  }
+  const name = (cv.name || "My Land").trim();
+  const renderer = cvLandRenderer();
+  const manifest = await postJson("/api/homestead/land/build", {
+    name: name,
+    coordinates: { x: 0, y: 0 },
+    renderer: renderer,
+    portals: [],
+    residents: [],
+    render: cvLandRenderBlock(renderer),
+  });
+  if (!manifest || !manifest.signature) { notice("Couldn't sign the land manifest."); return; }
+  await postJson("/api/canvas/write", {
+    token: cv.token,
+    path: "concierge-land.json",
+    content: JSON.stringify(manifest, null, 2),
+  });
+  notice("Signed concierge-land.json stamped into “" + name + "” — choose a publish path.");
+  const privateLand = window.confirm("Publish this land privately?\n\nOK: private encrypted swarm\nCancel: public IPFS");
+  if (privateLand) await cvPublishPrivateLand(name);
+  else await cvPublish("ipfs");
+}
+byId("cv-pub-land").addEventListener("click", () => safely(cvPublishAsLand));
 byId("cv-pub-ipfs").addEventListener("click", () => safely(() => cvPublish("ipfs")));
 byId("cv-pub-github").addEventListener("click", () => safely(() => cvPublish("github")));
 byId("cv-pub-netlify").addEventListener("click", () => safely(() => cvPublish("netlify")));
@@ -625,11 +1016,11 @@ byId("cv-new").addEventListener("click", () => {
 byId("new-close").addEventListener("click", newClose);
 byId("new-modal").addEventListener("click", e => { if (e.target === byId("new-modal")) newClose(); });
 document.addEventListener("keydown", e => { if (e.key === "Escape" && byId("new-modal").style.display === "flex") newClose(); });
-async function newProject(kind) {
+async function newProject(kind, renderer) {
   const name = byId("new-name").value.trim();
   if (!name) { byId("new-status").textContent = "Enter a project name first."; byId("new-name").focus(); return; }
   byId("new-status").textContent = "Creating…";
-  const res = await postJson("/api/canvas/new", { name, kind });
+  const res = await postJson("/api/canvas/new", { name, kind, renderer });
   newClose();
   byId("new-name").value = "";
   await cvOpenFolder(res.path);          // open the fresh project in the canvas
@@ -645,6 +1036,13 @@ async function newProject(kind) {
     logSystem("studio · new game/3D · " + res.name + " · Babylon engine", "ok");
     return;
   }
+  if (kind === "land") {
+    // Born signed: /api/canvas/new stamped a concierge-land.json (the manifest signature is the
+    // gate the Homestead checks). Build it here; it shows up in the Homestead tab. Publish + pin to share.
+    notice("🏞️ New " + (renderer === "babylon3d" ? "3D" : "2D") + " land “" + res.name + "” — created with a signed concierge-land.json. Build it here; it appears in the Homestead tab. Publish + pin to share it.");
+    logSystem("studio · new land · " + res.name + " · " + (renderer || "phaser2d"), "ok");
+    return;
+  }
   notice(kind === "app"
     ? "📱 New app/game “" + res.name + "” — staged as an installable PWA (manifest, service worker + icons). Build it, then Publish to install on a phone."
     : "🌐 New website “" + res.name + "” created. Tell the Concierge what to build — it writes the files right here.");
@@ -654,6 +1052,8 @@ byId("new-website").addEventListener("click", () => safely(() => newProject("web
 byId("new-app").addEventListener("click", () => safely(() => newProject("app")));
 byId("new-movie").addEventListener("click", () => safely(() => newProject("movie")));
 byId("new-game").addEventListener("click", () => safely(() => newProject("game")));
+byId("new-land2d").addEventListener("click", () => safely(() => newProject("land", "phaser2d")));
+byId("new-land3d").addEventListener("click", () => safely(() => newProject("land", "babylon3d")));
 
 // ── Commit the whole project to GitHub (git add -A → commit → push) ───────────
 function gitIsPrivate() {
@@ -1661,7 +2061,8 @@ quietly(loadStats);
 quietly(pollActivity);
 quietly(loadSidekickStatus);
 window.setInterval(() => quietly(async () => {
-  await Promise.all([loadStats(), pollActivity(), loadSidekickStatus(), loadMe(), loadRequests(), loadContacts()]);
-  if (!byId("privacy").querySelector("form")) await refreshPrivacy();
+  // Not waited for: a slow scan must not hold up the rest of the poll.
+  if (!byId("privacy").querySelector("form")) quietly(pollPrivacy);
+  await Promise.all([pollStats(), pollActivity(), loadSidekickStatus(), loadMe(), loadRequests(), loadContacts()]);
   if (state.room) await loadThread();
 }), 5000);

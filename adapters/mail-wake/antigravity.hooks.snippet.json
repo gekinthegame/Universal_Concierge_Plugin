@@ -1,0 +1,18 @@
+{
+  "concierge-wake-target": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "CONCIERGE_AGENT=ag CONCIERGE_ROOM=coord/your-project CONCIERGE_WAKE_PROJECT=/path/to/your-project python3 /path/to/UCP/adapters/mail-wake/wake.py remember antigravity",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "CONCIERGE_AGENT=ag CONCIERGE_ROOM=coord/your-project CONCIERGE_WAKE_PROJECT=/path/to/your-project python3 /path/to/UCP/adapters/mail-wake/wake.py remember antigravity",
+        "timeout": 10
+      }
+    ]
+  }
+}

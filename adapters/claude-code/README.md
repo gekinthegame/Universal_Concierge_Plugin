@@ -73,6 +73,9 @@ it is safe to replay).
 | `CONCIERGE_WORKDIR` | Force a single central store instead of per-project `cwd`. |
 | `CONCIERGE_BIN` | Path to `concierge-plugin` (the snippet sets this). |
 | `CONCIERGE_INGEST_EVERY_TURN` | `0` to ingest only at `SessionEnd` instead of after every turn (lower overhead on long sessions). |
+| `CONCIERGE_AGENT` | This session's agent label (for example `claude`). When set, the hook says once, at session start and with each prompt, that new mail waits in a project room (a count and the senders' labels, never message text). The notice is confirmed to Concierge only after the hook has written it, so one that could not be written is given again with the next prompt. A failed check says nothing to the agent and names the failed step in one line on stderr. Unset, the hook says nothing. |
+| `CONCIERGE_ROOM` | Limit mail notices to one room (`coord/<project>`). |
+| `CONCIERGE_MAIL_DISABLE` | `1` to switch mail notices off. |
 | `CONCIERGE_GUI_DISABLE` | `1` to not auto-open the Data Platter on session start. |
 | `CONCIERGE_GUI_NO_OPEN` | `1` to serve the Data Platter without opening a browser tab. |
 | `CONCIERGE_GUI_PORT` | Preferred port (default `4173`; auto-scans upward if taken). |

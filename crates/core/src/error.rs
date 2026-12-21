@@ -96,6 +96,27 @@ pub enum Error {
     #[error("update failed: {0}")]
     Update(String),
 
+    /// A strict bind was refused because the record is not in the store (for
+    /// example, the clean-up removed it between its write and its bind). Writing
+    /// the same content again brings back the same CID; the bind can then be retried.
+    #[error("record-missing: {0} is not in the store, so the name was not changed")]
+    RecordMissing(String),
+
+    /// A strict bind was refused because the name was not bound as the caller
+    /// expected: something else changed it first. Nothing was changed.
+    #[error("bind-conflict: {name} is {found}, not {expected}; the name was not changed")]
+    BindConflict {
+        name: String,
+        expected: String,
+        found: String,
+    },
+
+    /// A name write or clean-up was refused because this store's names are kept by
+    /// the other name backend (or the store's authority marker cannot be read).
+    /// Nothing was changed.
+    #[error("name-authority: {0}; nothing was changed")]
+    NameAuthority(String),
+
     /// Wraps the underlying `mem` invocation or I/O failure.
     #[error("core binding I/O error: {0}")]
     Io(String),

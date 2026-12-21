@@ -13,9 +13,9 @@ use crate::node::{
 use crate::store::{Store, SystemClock};
 use crate::verifier;
 use crate::work::{
-    AlignmentPrompt, FileWrite, MAX_REPAIR_LAPS, WorkReport, WorkTrace, alignment_prompt_text,
-    execute_project_tool, extract_file_body, file_prompt_text, manifest_prompt_text,
-    parse_manifest, parse_tool_request, persist_file_node, project_file_map,
+    AlignmentPrompt, FileWrite, MAX_REPAIR_LAPS, WorkReport, WorkTokenStats, WorkTrace,
+    alignment_prompt_text, execute_project_tool, extract_file_body, file_prompt_text,
+    manifest_prompt_text, parse_manifest, parse_tool_request, persist_file_node, project_file_map,
     project_file_map_summary, upsert_write, work_files_summary, write_workspace_file,
 };
 use std::fmt::Write as _;
@@ -142,6 +142,24 @@ impl<M: Model> Session<M> {
         user_input: &str,
         on_token: &mut dyn FnMut(&str),
     ) -> anyhow::Result<String> {
+        self.turn_inner(user_input, &[], on_token)
+    }
+
+    /// Multimodal turn passing optional base64 images to `Model::complete_with_images`.
+    pub fn turn_with_images(
+        &mut self,
+        user_input: &str,
+        images: &[String],
+    ) -> anyhow::Result<String> {
+        self.turn_inner(user_input, images, &mut |_| {})
+    }
+
+    fn turn_inner(
+        &mut self,
+        user_input: &str,
+        images: &[String],
+        on_token: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<String> {
         let model_name = self.model.name().to_string();
         let prompt_text = self.prompt_text(user_input)?;
         let context_edges = self
@@ -162,7 +180,12 @@ impl<M: Model> Session<M> {
             context_edges,
         )?;
 
-        let answer = match self.model.complete_streaming(&prompt_text, on_token) {
+        let answer_res = if images.is_empty() {
+            self.model.complete_streaming(&prompt_text, on_token)
+        } else {
+            self.model.complete_with_images(&prompt_text, images)
+        };
+        let answer = match answer_res {
             Ok(answer) => answer,
             Err(err) => {
                 let tool_cid = self.write_tool_result(
@@ -179,8 +202,10 @@ impl<M: Model> Session<M> {
                 return Err(err);
             }
         };
-        // Close the streamed answer line before the post-model record trace.
-        on_token("\n");
+        if images.is_empty() {
+            // Close the streamed answer line before the post-model record trace.
+            on_token("\n");
+        }
 
         let tool_cid =
             self.write_tool_result(&model_name, &prompt_text, &answer, true, prompt_cid)?;
@@ -419,12 +444,22 @@ impl<M: Model> Session<M> {
             }],
         )?;
 
+        let mut token_stats = WorkTokenStats {
+            planner_model: concierge_name.clone(),
+            worker_model: worker_name.clone(),
+            ..Default::default()
+        };
         let mut writes: Vec<FileWrite> = Vec::new();
         let mut transcript = String::new();
         for target in &manifest {
             let file_prompt = file_prompt_text(&plan_text, &manifest, &writes, target);
+            token_stats.worker_calls += 1;
+            token_stats.worker_prompt_chars += file_prompt.len();
             let reply = match self.worker.as_ref().unwrap().complete(&file_prompt) {
-                Ok(reply) => reply,
+                Ok(reply) => {
+                    token_stats.worker_output_chars += reply.len();
+                    reply
+                }
                 Err(err) => {
                     on_trace(WorkTrace::note(
                         format!("Worker error: {target}"),
@@ -528,6 +563,7 @@ impl<M: Model> Session<M> {
                 &manifest,
                 worker_result_cid,
                 lap,
+                &mut token_stats,
                 on_trace,
             )?;
             repair_turns.push(prompt_cid);
@@ -647,10 +683,26 @@ impl<M: Model> Session<M> {
         self.write_conversation_head()?;
         self.maybe_checkpoint()?;
 
+        token_stats.est_tokens_offloaded_to_worker =
+            (token_stats.worker_prompt_chars + token_stats.worker_output_chars).div_ceil(4);
+        on_trace(WorkTrace::note(
+            "Token Economy",
+            format!(
+                "planner={} worker={} calls={} prompt_chars={} output_chars={} est_tokens_offloaded={}",
+                token_stats.planner_model,
+                token_stats.worker_model,
+                token_stats.worker_calls,
+                token_stats.worker_prompt_chars,
+                token_stats.worker_output_chars,
+                token_stats.est_tokens_offloaded_to_worker
+            ),
+        ));
+
         Ok(WorkReport {
             plan: plan_cid,
             worker_response: worker_response_cid,
             files,
+            token_stats,
         })
     }
 
@@ -754,6 +806,7 @@ impl<M: Model> Session<M> {
         manifest: &[String],
         worker_result_cid: Cid,
         lap: usize,
+        token_stats: &mut WorkTokenStats,
         on_trace: &mut dyn FnMut(WorkTrace),
     ) -> anyhow::Result<(Cid, Cid)> {
         let worker = self.worker.as_ref().expect("worker model present");
@@ -787,8 +840,13 @@ impl<M: Model> Session<M> {
                 findings: &findings,
                 audit: &full_audit,
             });
+            token_stats.worker_calls += 1;
+            token_stats.worker_prompt_chars += prompt.len();
             let reply = match worker.complete(&prompt) {
-                Ok(reply) => reply,
+                Ok(reply) => {
+                    token_stats.worker_output_chars += reply.len();
+                    reply
+                }
                 Err(err) => {
                     on_trace(WorkTrace::note(
                         format!("Alignment error: {path}"),
@@ -822,8 +880,13 @@ impl<M: Model> Session<M> {
                     "{prompt}\n\nTool result from {}:\n{}\n\nNow return the complete corrected contents for {path} as one fenced code block.",
                     request.name, result.output
                 );
+                token_stats.worker_calls += 1;
+                token_stats.worker_prompt_chars += followup.len();
                 match worker.complete(&followup) {
-                    Ok(reply) => reply,
+                    Ok(reply) => {
+                        token_stats.worker_output_chars += reply.len();
+                        reply
+                    }
                     Err(err) => {
                         on_trace(WorkTrace::note(
                             format!("Alignment error: {path}"),

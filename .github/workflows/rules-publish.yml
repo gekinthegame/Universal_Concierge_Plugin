@@ -102,8 +102,22 @@ jobs:
           print(f"epoch={epoch} version={version} sha256={sha[:16]}…")
           PY
 
+      - name: Check publish credentials
+        id: creds
+        env:
+          SIGNING_KEY: ${{ secrets.RULES_SIGNING_KEY }}
+          IPNS_KEY_B64: ${{ secrets.RULES_IPNS_KEY }}
+          KUBO_RPC_ADDR: ${{ secrets.KUBO_RPC_ADDR }}
+        shell: bash
+        run: |
+          if [ -n "${SIGNING_KEY:-}" ] && [ -n "${IPNS_KEY_B64:-}" ] && [ -n "${KUBO_RPC_ADDR:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Pin + publish to IPNS
-        if: ${{ secrets.RULES_SIGNING_KEY != '' && secrets.RULES_IPNS_KEY != '' && secrets.KUBO_RPC_ADDR != '' }}
+        if: steps.creds.outputs.configured == 'true'
         env:
           SIGNING_KEY: ${{ secrets.RULES_SIGNING_KEY }}
           IPNS_KEY_B64: ${{ secrets.RULES_IPNS_KEY }}
@@ -143,7 +157,7 @@ jobs:
           echo "published manifest $MCID (bundle $CID) to IPNS"
 
       - name: Publish configuration notice
-        if: ${{ secrets.RULES_SIGNING_KEY == '' || secrets.RULES_IPNS_KEY == '' || secrets.KUBO_RPC_ADDR == '' }}
+        if: steps.creds.outputs.configured != 'true'
         run: |
           echo "::notice::Rules were validated but not published. Configure RULES_SIGNING_KEY, RULES_IPNS_KEY, and KUBO_RPC_ADDR to publish to the durable IPNS channel."
 

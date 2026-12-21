@@ -89,21 +89,33 @@ impl MemCli {
     /// stale or legacy thread the user no longer wants. Returns whether the room had
     /// a bound head to remove.
     pub fn delete_thread(&self, room: &str) -> Result<bool> {
-        let mut store = self.open_store()?;
-        let removed = store
-            .unbind(&room_latest_name(room))
-            .map_err(|e| Error::Io(format!("unbind room head: {e}")))?;
+        let name = room_latest_name(room);
+        // An unbind is a name write: not while the clean-up runs, one at a time.
+        let held = crate::store_lock::name_write(&self.store_dir()?)?;
+        self.claim_authority()?;
+        let removed = self.unbind_locked(&name)?;
+        drop(held);
         let path = self.room_book_path()?;
         crate::state::update_json::<RoomBook, _>(&path, |book| {
             book.remove(room);
             Ok(())
         })?;
+        self.coord_forget_room(room)?;
         Ok(removed)
     }
 
     /// Post a signed message to a room, returning its CID. Enforces the AI-send
     /// lever (send-side): an `ai` install cannot post to a Human-only room.
+    ///
+    /// Reading the room head and binding the new head happen under one lock, so two
+    /// processes posting at the same moment (two agents, each with its own MCP
+    /// server) link one after the other instead of both linking to the same parent.
     pub fn post_message(&self, room: &str, payload: &str) -> Result<Cid> {
+        let lock = self.store_dir()?.join("room-heads");
+        crate::state::with_lock(&lock, || self.post_message_locked(room, payload))
+    }
+
+    fn post_message_locked(&self, room: &str, payload: &str) -> Result<Cid> {
         let cfg = self.config()?;
         let policy = self.room_book()?.policy(room);
         if !policy.may_send(&cfg.identity.kind, payload) {
@@ -389,16 +401,37 @@ impl MemCli {
     /// Assemble a room's thread in chronological order by walking parent links
     /// back from the room head, verifying every message. Muted authors are hidden
     /// (receiver-side) but still traversed — **mute ≠ deafen**.
+    ///
+    /// A message this handle has read before is not read from the disk again while
+    /// its block is there (`room_walk`); the links between messages are followed
+    /// anew every time.
     pub fn room_thread(&self, room: &str) -> Result<Vec<(Cid, MessageEnvelope)>> {
         let book = self.room_book()?;
-        let mut out = Vec::new();
-        let mut visited = BTreeSet::new();
         let root = match self.resolve(&room_latest_name(room)) {
             Ok(cid) => Some(cid),
             Err(Error::NameUnbound(_)) => None,
             Err(e) => return Err(e),
         };
-        if let Some(cid) = root {
+        let mut out = match root {
+            Some(head) => self.walk_room(room, &head)?,
+            None => {
+                self.forget_room_walk(room);
+                Vec::new()
+            }
+        };
+        out.retain(|(_, env)| !book.is_muted(room, &env.key));
+        out.sort_by(|a, b| message_order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
+    }
+
+    /// [`Self::room_thread`] as it was before anything was remembered: every message
+    /// read from the disk. What the remembering walk is checked against.
+    #[cfg(test)]
+    pub(super) fn room_thread_read_anew(&self, room: &str) -> Result<Vec<(Cid, MessageEnvelope)>> {
+        let book = self.room_book()?;
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        if let Ok(cid) = self.resolve(&room_latest_name(room)) {
             self.collect_thread(room, &book, &cid, &mut visited, &mut out)?;
         }
         out.sort_by(|a, b| message_order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
@@ -479,6 +512,7 @@ impl MemCli {
         Ok(Some(cid))
     }
 
+    #[cfg(test)]
     fn collect_thread(
         &self,
         room: &str,

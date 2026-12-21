@@ -22,30 +22,6 @@ function svgNode(tag, attrs, text) {
   return item;
 }
 function clear(item) { item.replaceChildren(); }
-// A small padlock glyph (shackle arc + body + keyhole) centered at (cx, cy).
-function lockGlyph(cx, cy, color) {
-  const g = svgNode("g", {});
-  g.append(svgNode("path", { d: "M " + (cx - 3) + " " + (cy - 1) + " v -2 a 3 3 0 0 1 6 0 v 2", fill: "none", stroke: color, "stroke-width": 1.3 }));
-  g.append(svgNode("rect", { x: cx - 4.5, y: cy - 1, width: 9, height: 7, rx: 1.3, fill: color }));
-  g.append(svgNode("circle", { cx: cx, cy: cy + 2.4, r: 1, fill: "var(--black)" }));
-  return g;
-}
-function brainGlyph(cx, cy, size, color) {
-  const g = svgNode("g", { class: "brain-icon" });
-  const s = size;
-  // A soft halo behind the brain — pulses (via CSS) whenever the private node is
-  // live, so the running Sidekick is felt at the center of the graph.
-  g.append(svgNode("circle", { cx, cy, r: s * 0.62, class: "brain-halo" }));
-  const img = svgNode("image", {
-    href: "/api/brain.png",
-    x: cx - s / 2,
-    y: cy - s / 2,
-    width: s,
-    height: s
-  });
-  g.append(img);
-  return g;
-}
 function shortCid(cid) { return cid ? cid.slice(0, 12) + "..." + cid.slice(-5) : "none"; }
 // Compact timestamp from unix seconds (graph nodes, checkpoint ticks). Empty if unknown.
 function fmtWhen(ts) {
@@ -117,6 +93,14 @@ async function safely(action) {
 async function quietly(action) {
   try { await action(); } catch (error) { notice(error.message || String(error)); }
 }
+// A failure that is deliberately not shown to the user is still kept, newest last, where a
+// developer can read it: window.conciergeQuietFailures.
+const quietFailures = [];
+function keepQuiet(where, error) {
+  quietFailures.push({ where, error: String((error && error.message) || error), at: Date.now() });
+  if (quietFailures.length > 50) quietFailures.shift();
+}
+window.conciergeQuietFailures = quietFailures;
 
 // ── UI event delegation ───────────────────────────────────────────────────────
 // One set of document-level listeners drives every STATIC control, instead of a
@@ -138,7 +122,7 @@ function topOverlay() {
   return open[open.length - 1] || null;
 }
 // Handlers factored out of the old inline bindings so ACTIONS can reference them.
-function openProfileBundle() { return Promise.all([loadProfile(), loadContacts(), loadRequests()]); }
+function openProfileBundle() { return Promise.all([window.loadProfile(), window.loadContacts(), window.loadRequests()]); }
 function focusNetworkName() { const f = byId("network-name"); if (f) { f.value = ""; f.focus(); } }
 async function bookmarksSync() {
   const st = byId("bookmarks-status"); if (st) { clear(st); st.appendChild(document.createTextNode("Syncing…")); }
@@ -247,7 +231,7 @@ async function loadGraphTree() {
   const names = await getJson("/api/names");
   renderGraphTree(names, byId("graph-tree"));
 }
-function ftFolder(open, icon, label, count, key, body, badge) {
+function ftFolder({ open, icon, label, count, key, body, badge }) {
   const head = node("button", "ft-row ft-folder-row" + (open ? " open" : ""));
   head.dataset.key = key; // so an incremental insert can find this folder
   head.append(node("span", "disclosure", open ? "▾" : "▸"), node("span", "ft-icon", icon),
@@ -351,17 +335,17 @@ function renderGraphTree(names, container) {
   sortedMonths.forEach(([mKey, m]) => {
     const mOpen = state.namesOpen.has("g:" + mKey);
     const mBody = node("div", "ft-body"); mBody.style.display = mOpen ? "block" : "none";
-    const mGroup = appendChildren(node("div", "ft-group"), ftFolder(mOpen, "📁", m.label, m.count, "g:" + mKey, mBody), mBody);
+    const mGroup = appendChildren(node("div", "ft-group"), ftFolder({ open: mOpen, icon: "📁", label: m.label, count: m.count, key: "g:" + mKey, body: mBody }), mBody);
     [...m.days.entries()].sort((a, b) => b[1].sort - a[1].sort).forEach(([dKey, d]) => {
       const dOpen = state.namesOpen.has("g:" + dKey);
       const dBody = node("div", "ft-body"); dBody.style.display = dOpen ? "block" : "none";
-      const dGroup = appendChildren(node("div", "ft-group ft-indent"), ftFolder(dOpen, "📁", d.label, d.count, "g:" + dKey, dBody), dBody);
+      const dGroup = appendChildren(node("div", "ft-group ft-indent"), ftFolder({ open: dOpen, icon: "📁", label: d.label, count: d.count, key: "g:" + dKey, body: dBody }), dBody);
       [...d.sessions.entries()].sort((a, b) => b[1].sort - a[1].sort).forEach(([sKey, s]) => {
         const sk = "g:" + dKey + ":" + sKey;
         const sOpen = state.namesOpen.has(sk);
         const sBody = node("div", "ft-body"); sBody.style.display = sOpen ? "block" : "none";
         s.entries.sort((a, b) => a.sort - b.sort).forEach(entry => sBody.append(fileLeaf(entry)));
-        dBody.append(appendChildren(node("div", "ft-group ft-indent"), ftFolder(sOpen, "🗂", s.label, s.entries.length, sk, sBody, s.hasLinks ? "🔗" : null), sBody));
+        dBody.append(appendChildren(node("div", "ft-group ft-indent"), ftFolder({ open: sOpen, icon: "🗂", label: s.label, count: s.entries.length, key: sk, body: sBody, badge: s.hasLinks ? "🔗" : null }), sBody));
       });
       mBody.append(dGroup);
     });
@@ -470,7 +454,7 @@ const RECORD_PIN_SERVICES = [
   { key: "filebase", name: "Filebase", limit: "5 GB free" },
   { key: "pinata", name: "Pinata", limit: "1 GB free" },
   { key: "foureverland", name: "4EVERLAND", limit: "free tier" },
-  { key: "ipfs", name: "IPFS pinning service", limit: "any PSA endpoint" },
+  { key: "ipfs", name: "IPFS pinning service", account: "an IPFS pinning service", limit: "any PSA endpoint" },
 ];
 
 // A pin bar for the open record: a Public/Private toggle + the same provider menu as
@@ -515,7 +499,7 @@ function buildRecordPinBar(cid) {
   settings.type = "button";
   settings.style.borderTop = "1px solid var(--line)";
   settings.style.color = "var(--gold)";
-  settings.addEventListener("click", () => pinOpen());
+  settings.addEventListener("click", () => window.pinOpen());
   menu.append(settings);
   group.append(btn, menu);
 
@@ -527,16 +511,15 @@ function buildRecordPinBar(cid) {
 
 async function recPin(cid, service, bar) {
   const onNode = service === "node";
-  const dest = onNode
-    ? "your private node"
-    : ((typeof PIN_META !== "undefined" && PIN_META[service]) ? PIN_META[service].name : service);
+  const known = RECORD_PIN_SERVICES.find(s => s.key === service);
+  const dest = onNode ? "your private node" : (known ? (known.account || known.name) : service);
   // Connect gate: open the same guided walk-through if an external service isn't set up
   // yet. The private node is local — no account to connect.
   if (!onNode) {
-    let status = {}; try { status = await getJson("/api/pin/credentials"); } catch (e) {}
+    let status = {}; try { status = await getJson("/api/pin/credentials"); } catch (e) { keepQuiet("pin credentials", e); }
     if (!status[service]) {
       notice("Connect your " + dest + " account to pin there.");
-      pinOpen(service);
+      window.pinOpen(service);
       return;
     }
   }
@@ -579,7 +562,7 @@ async function loadHotManager() {
   byId("hot-modal").style.display = "flex";
   const list = byId("hot-list"); clear(list);
   list.append(node("div", "pin-hint", "Loading…"));
-  let data; try { data = await getJson("/api/hot-pins"); } catch (e) { clear(list); list.append(node("div", "empty", "Could not load.")); return; }
+  let data; try { data = await getJson("/api/hot-pins"); } catch { clear(list); list.append(node("div", "empty", "Could not load.")); return; }
   const pins = data.pins || [];
   clear(list);
   if (!pins.length) { list.append(node("div", "empty", "Nothing kept hot yet. Open a record → 📌 Pin ▾ → 🔥 Keep hot on my node.")); return; }
@@ -887,18 +870,46 @@ async function renderSessionPrivacy(panel, sessionCid, seq) {
 // info, so it must never hold the blocking overlay: callers can `await
 // refreshPrivacy()` but it returns immediately and does the heavy work in the
 // background (`quietly`). Overlapping requests coalesce into a single re-run so
-// the 5s poll and rapid selections can't stack expensive scans.
+// rapid selections can't stack expensive scans. The 5s poll is different: it never asks
+// for a re-run, or a scan slower than the poll would be repeated without end. A re-run
+// the user asked for is made even when the scan before it failed.
 let privacyRunning = false;
 let privacyRerun = false;
 function refreshPrivacy() {
-  if (privacyRunning) { privacyRerun = true; return Promise.resolve(); }
-  privacyRunning = true;
-  quietly(async () => {
-    try {
-      do { privacyRerun = false; await refreshPrivacyBody(); } while (privacyRerun);
-    } finally { privacyRunning = false; }
-  });
+  if (privacyRunning) privacyRerun = true;
+  else quietly(runPrivacy);
   return Promise.resolve();
+}
+async function runPrivacy() {
+  privacyRunning = true;
+  try {
+    do {
+      privacyRerun = false;
+      try { await refreshPrivacyBody(); } catch (error) {
+        if (!privacyRerun) throw error;
+        keepQuiet("privacy, before another was chosen", error);
+      }
+    } while (privacyRerun);
+  } finally { privacyRunning = false; }
+}
+const pollPrivacy = paced(async () => { if (!privacyRunning) await runPrivacy(); });
+const pollStats = paced(loadStats);
+
+// A read for a timer: never two at once, and after a slow one (250 ms or more) a pause of
+// twenty times as long as it took, at most ten minutes. Kept like `StatsCache::reuse_for`.
+// What is shown can be older than the pause: the next read waits for a tick and takes time.
+function paced(read) {
+  let running = false, after = 0;
+  return async () => {
+    if (running || performance.now() < after) return;
+    running = true;
+    const started = performance.now();
+    try { await read(); } finally {
+      const ended = performance.now(), took = ended - started;
+      after = took < 250 ? 0 : ended + Math.min(took * 20, 600000);
+      running = false;
+    }
+  };
 }
 async function refreshPrivacyBody() {
   const target = state.selected || state.root;
@@ -930,8 +941,15 @@ async function refreshPrivacyBody() {
     panel.append(node("div", "pblockers", "⚠ " + info.sensitivity_warnings.length + " sensitive finding(s)"));
   }
 
-  // Clear for export: the explicit, password-gated act that lifts the default
-  // fence so this subgraph can be published / shared / exported.
+
+  privacyClearAction(panel, target, info);
+  privacyBlockers(panel, info);
+  privacyRefence(panel, target, info);
+  privacyPublishActions(panel, target, info);
+}
+// Clear for export: the explicit, password-gated act that lifts the default
+// fence so this subgraph can be published / shared / exported.
+function privacyClearAction(panel, target, info) {
   if (!info.cleared && !info.known_public) {
     if (info.password_set) {
       const clearBtn = node("button", "pbtn danger", "Clear for export");
@@ -948,7 +966,9 @@ async function refreshPrivacyBody() {
       }));
     }
   }
-
+}
+// What stands in the way of an export, each with a button that goes to it.
+function privacyBlockers(panel, info) {
   if (info.blocked && info.blocking_locks.length) {
     const blockers = node("div", "pblockers");
     blockers.append(node("div", "", info.blocked_node_count + " fenced node(s), " + info.blocked_file_count + " fenced file path(s) block this export:"));
@@ -960,9 +980,10 @@ async function refreshPrivacyBody() {
     });
     panel.append(blockers);
   }
-
-  // Re-fence: restore the default fence on a previously-cleared root. This makes
-  // the data *more* private, so it needs no password.
+}
+// Re-fence: restore the default fence on a previously-cleared root. This makes
+// the data *more* private, so it needs no password.
+function privacyRefence(panel, target, info) {
   if (info.cleared) {
     panel.append(node("div", "review", "Re-fencing restores local-only protection and blocks export again."));
     const refence = node("button", "pbtn", "Re-fence (make private)");
@@ -975,7 +996,9 @@ async function refreshPrivacyBody() {
     }));
     panel.append(refence);
   }
-
+}
+// Setting the store password, or the two ways to publish once it is set.
+function privacyPublishActions(panel, target, info) {
   if (!info.password_set) {
     panel.append(passwordSetupAction("Set store password", async (password, confirmPassword) => {
       await postJson("/api/set-password", { password, confirm_password: confirmPassword });
@@ -1113,7 +1136,7 @@ async function loadRooms() {
 async function showThreadPicker() {
   const picker = byId("thread-picker"); if (!picker) return;
   let rooms = [];
-  try { rooms = await getJson("/api/rooms"); } catch (e) { rooms = []; }
+  try { rooms = await getJson("/api/rooms"); } catch { rooms = []; }
   clear(picker);
   if (!rooms.length) {
     picker.append(node("div", "empty", "No threads yet — a thread appears once you exchange messages in a room or with an approved peer."));
@@ -1191,8 +1214,8 @@ async function loadThread(room) {
     const reveal = node("button", "", "reveal CID");
     reveal.addEventListener("click", () => { reveal.textContent = message.cid; });
     head.append(role, mute, reveal);
-    // Phase I — structural importance + follow lens (all local). The trust-tier badge
-    // was removed from the bubble header for a friendlier, less cluttered chat.
+    // Phase I — structural importance + follow lens (all local). The bubble header
+    // carries no trust-tier badge, to keep the chat uncluttered.
     if (message.followed) head.append(Object.assign(node("span", "trust-follow", "following"), { title: "Authored by someone you follow" }));
     if (message.importance > 0) head.append(Object.assign(node("span", "trust-importance", "ties " + message.importance), { title: "How many decisions/files this message ties together (structural importance, not popularity)" }));
     item.append(head, node("p", "", message.payload)); container.append(item);
@@ -1277,7 +1300,7 @@ function openIngestModal() {
 // device's scopes + their validity, epoch health, and who is revoked.
 async function loadNetwork() {
   let data;
-  try { data = await getJson("/api/network"); } catch (e) { return; }
+  try { data = await getJson("/api/network"); } catch { return; }
   const idBar = byId("network-identity"); clear(idBar);
   idBar.append(node("span", "", "UserID (root): "), Object.assign(node("b", "", data.user_id ? shortCid(data.user_id) : "—"), { title: data.user_id || "" }));
   idBar.append(node("span", "", "This device: "), Object.assign(node("b", "", data.device_id ? shortCid(data.device_id) : "—"), { title: data.device_id || "" }));
@@ -1358,7 +1381,7 @@ function pairPasteBox(placeholder) {
   const ta = document.createElement("textarea"); ta.className = "input"; ta.rows = 5; ta.spellcheck = false; ta.placeholder = placeholder;
   return ta;
 }
-function pairParse(text) { try { return JSON.parse(text.trim()); } catch (e) { notice("That doesn't look right — copy the WHOLE block of text and paste it again."); return null; } }
+function pairParse(text) { try { return JSON.parse(text.trim()); } catch { notice("That doesn't look right — copy the WHOLE block of text and paste it again."); return null; } }
 
 async function pairShareWizard() {
   const { overlay, body } = pairOverlay("📲 Pair another device");
@@ -1463,7 +1486,7 @@ function mapY(lat) { return MAP.y0 + (90 - lat) / 180 * MAP.h; }
 let DISC_LAND_PATHS = null;
 async function loadWorldMap() {
   if (DISC_LAND_PATHS) return;
-  try { DISC_LAND_PATHS = await getJson("/worldmap.json"); } catch (e) { DISC_LAND_PATHS = []; }
+  try { DISC_LAND_PATHS = await getJson("/worldmap.json"); } catch { DISC_LAND_PATHS = []; }
 }
 // Deterministic, region-weighted location for a peer (no geo-IP yet — see note in the
 // caption). Stable per peer id, biased toward where nodes actually cluster, so the map
@@ -1685,7 +1708,7 @@ function renderConciergeList(peers) {
 }
 async function loadPeers() {
   await loadWorldMap();
-  let data; try { data = await getJson("/api/peers"); } catch (e) { return; }
+  let data; try { data = await getJson("/api/peers"); } catch { return; }
   renderDiscovery(data);
 }
 function startDiscPoll() { stopDiscPoll(); bindDiscInteractions(); quietly(loadPeers); discPoll = setInterval(() => quietly(loadPeers), 4000); }
@@ -1711,6 +1734,53 @@ async function loadUpdateStatus() {
 }
 // update-check handled by delegation (data-action="updateCheck").
 
+// ── Brain tab: residents (on-node desks) ─────────────────────────────────────────
+// Each resident is a supervised process with a desk (crates/resident + mem::desk): it runs a
+// local model's turn on this node and, in world mode, moves a droid on the land. The Chat
+// button opens /desk?name=<n> in its own window, so the conversation stays up while the user
+// works in any tab here.
+function openDesk(name) {
+  const url = "/desk?name=" + encodeURIComponent(name);
+  const w = window.open(url, "concierge-desk-" + name, "popup=yes,width=460,height=720");
+  if (!w) notice("Pop-up blocked — allow pop-ups for this page to open the desk.");
+}
+async function loadBrainResidents() {
+  const box = byId("brain-residents");
+  if (!box) return;
+  let residents = [];
+  try { residents = (await getJson("/api/homestead/residents")).residents || []; } catch { residents = []; }
+  clear(box);
+  if (!residents.length) {
+    box.append(node("div", "eyebrow", "No residents reporting — the kernel spawns them next to the node (build concierge-resident; CONCIERGE_NO_RESIDENTS=1 keeps them off)."));
+    return;
+  }
+  residents.forEach((r) => {
+    const llm = (r.capabilities && r.capabilities.local_llm) || {};
+    const online = !!r.online;
+    const head = node("div", "model");
+    const d = node("span", "dot", "");
+    d.style.background = online ? (r.state === "working" ? "var(--gold, #f0c767)" : "var(--led)") : "var(--faint)";
+    d.style.boxShadow = online ? "0 0 8px " + (r.state === "working" ? "var(--gold, #f0c767)" : "var(--led)") : "none";
+    head.append(d, node("span", "", (r.name || "resident") + " · " + (online ? (r.state === "working" ? "thinking" : (r.state || "idle")) : "offline")));
+    const btn = node("button", "tool-button", "Chat");
+    btn.type = "button";
+    btn.style.cssText = "margin-left:auto;width:auto;padding:3px 12px;";
+    btn.addEventListener("click", () => openDesk(r.name || "resident"));
+    head.append(btn);
+    // An offline resident's status file is a stale snapshot — don't repeat its old LLM
+    // claim; say when it was last seen and what brings residents back.
+    const stale = Number(r.stale_for_secs || 0);
+    const ago = stale < 90 ? stale + "s" : stale < 5400 ? Math.round(stale / 60) + "m" : stale < 172800 ? Math.round(stale / 3600) + "h" : Math.round(stale / 86400) + "d";
+    const det = node("div", "eyebrow", online
+      ? (llm.provider || "ollama") + " @ " + (llm.endpoint || "?") + " · " +
+        (llm.reachable ? "model reachable" : "model unreachable — start Ollama on this node")
+      : "not running · last seen " + ago + " ago — the kernel spawns residents from a concierge-resident binary beside it; build it, then restart the kernel");
+    det.style.color = "var(--faint)";
+    det.style.margin = "2px 0 8px";
+    box.append(head, det);
+  });
+}
+
 // ── Brain tab: the sovereign LLM engine + the on-node embedder ───────────────────
 // A compact collapsible <pre> of raw JSON — used wherever a metric provider's exact
 // schema isn't known, so we never invent a bar/number for a field that isn't there.
@@ -1733,118 +1803,114 @@ function brainRow(key, value) {
 const brainStatusCache = {};
 // The Concierge's PRIMARY brain is the host harness it's mounted to (e.g. Claude Code) — the
 // large model that drives it via MCP. The Sovereign LLM below is the optional private alternative.
+// One harness status. When it cannot be read, the LAST good value is shown, so a momentary
+// blip never hides a detected harness (which can look like "only 3 of 4 show"); the value is
+// then marked `stale`, the row says so, and the failure is kept for a developer.
+async function fetchBrainStatus(url, key) {
+  let failure = null;
+  const fresh = await getJson(url).catch((error) => { failure = error; });
+  if (!failure) { brainStatusCache[key] = fresh; return fresh; }
+  keepQuiet("harness status: " + key, failure);
+  return Object.assign({}, brainStatusCache[key], { stale: true });
+}
+// One row per detected harness — the Concierge auto-mounts whichever it finds.
+function brainHostRow(host, connected, name, detail, toggle) {
+  const head = node("div", "model");
+  const d = node("span", "dot", "");
+  d.style.background = connected ? "var(--led)" : "var(--faint)";
+  d.style.boxShadow = connected ? "0 0 8px var(--led)" : "none";
+  head.append(d, node("span", "", name));
+  if (toggle) head.append(toggle);
+  const det = node("div", "eyebrow", detail);
+  det.style.color = "var(--faint)";
+  det.style.margin = "2px 0 8px";
+  host.append(head, det);
+}
+// What a harness's row says. `hostDriver` marks the MCP host (Claude Code), which drives
+// the Concierge rather than being read off disk.
+function brainHarnessText(st, label, hostDriver) {
+  const available = !!(st && st.available);
+  const attached = !!(st && st.attached);
+  const n = (st && st.session_count) || 0, t = (st && st.transcript_count) || 0;
+  let name, detail;
+  if (!available) {
+    name = label + " · not detected";
+    detail = "not detected — run " + label + " and its sessions will appear here to capture";
+  } else if (hostDriver) {
+    name = label + " · connected";
+    detail = (attached ? "capturing" : "detected — not attached") + " · " + n + " session" + (n === 1 ? "" : "s") + " · drives the Concierge via MCP";
+  } else {
+    name = label + " · " + (attached ? "capturing" : "detected");
+    detail = n + " session" + (n === 1 ? "" : "s") + " across " + t + " transcript" + (t === 1 ? "" : "s") + (attached ? " · ingesting into memory" : " · attach to capture into memory");
+  }
+  if (st && st.stale) detail += " · status could not be refreshed just now";
+  return { available, attached, name, detail };
+}
+// The Ingest and Attach/Detach buttons of a detected harness.
+function brainHarnessControls(key, label, attached) {
+  const controls = node("div", "");
+  controls.style.cssText = "margin-left:auto;display:flex;gap:6px;align-items:center;";
+  // Manual one-time backfill of this harness's prior history (loading no longer
+  // auto-ingests it). Runs in the background on the server.
+  const ingest = node("button", "tool-button", "Ingest");
+  ingest.style.cssText = "padding:2px 12px;font-size:12px;";
+  ingest.title = "Backfill all of " + label + "'s past sessions into memory now (one-time).";
+  ingest.addEventListener("click", () => safely(async () => {
+    await postJson("/api/" + key + "/ingest", {});
+    notice("Ingesting " + label + " history in the background — watch the System Console.");
+  }));
+  const btn = node("button", "tool-button", attached ? "Detach" : "Attach");
+  btn.style.cssText = "padding:2px 12px;font-size:12px;";
+  btn.addEventListener("click", () => safely(async () => {
+    await postJson("/api/" + key + (attached ? "/detach" : "/attach"), {});
+    await loadBrainHost();
+  }));
+  controls.append(ingest, btn);
+  return controls;
+}
+// Every harness the Concierge supports gets a row — detected ones show their session
+// counts and a capture toggle; undetected ones read "not detected".
+function brainHarnessRow(host, st, key, label, hostDriver) {
+  const said = brainHarnessText(st, label, hostDriver);
+  const controls = said.available ? brainHarnessControls(key, label, said.attached) : null;
+  brainHostRow(host, said.available, said.name, said.detail, controls);
+}
+// The file-based harnesses, in the order their rows are shown. This list grows as new
+// adapters are added.
+const BRAIN_HARNESSES = [
+  ["aider", "Aider"], ["codex", "Codex"], ["gemini", "Gemini"], ["continue", "Continue"],
+  ["openclaw", "OpenClaw"], ["cline", "Cline"], ["cursor", "Cursor"], ["opendevin", "OpenDevin"],
+  ["copilot", "Copilot"], ["antigravity", "Antigravity"],
+];
 async function loadBrainHost() {
   // Fetch all harness statuses + meta in PARALLEL. The server handles each request
-  // on its own thread, so this collapses six sequential round-trips — each doing a
+  // on its own thread, so this collapses the sequential round-trips — each doing a
   // filesystem scan — into one. Doing them one-at-a-time is what made the tab hang.
-  // On a transient fetch failure, fall back to the LAST good value so a momentary
-  // blip never hides a detected harness (which can look like "only 3 of 4 show").
-  const fetchStatus = async (url, key) => {
-    try { const v = await getJson(url); brainStatusCache[key] = v; return v; }
-    catch (e) { return brainStatusCache[key] || {}; }
-  };
-  const [cc, aider, codex, gemini, cont, openclaw, cline, cursor, opendevin, copilot, meta] = await Promise.all([
-    fetchStatus("/api/claude-code/status", "cc"),
-    fetchStatus("/api/aider/status", "aider"),
-    fetchStatus("/api/codex/status", "codex"),
-    fetchStatus("/api/gemini/status", "gemini"),
-    fetchStatus("/api/continue/status", "continue"),
-    fetchStatus("/api/openclaw/status", "openclaw"),
-    fetchStatus("/api/cline/status", "cline"),
-    fetchStatus("/api/cursor/status", "cursor"),
-    fetchStatus("/api/opendevin/status", "opendevin"),
-    fetchStatus("/api/copilot/status", "copilot"),
-    fetchStatus("/api/meta", "meta"),
+  const [cc, meta, ...found] = await Promise.all([
+    fetchBrainStatus("/api/claude-code/status", "cc"),
+    fetchBrainStatus("/api/meta", "meta"),
+    ...BRAIN_HARNESSES.map(([key]) => fetchBrainStatus("/api/" + key + "/status", key)),
   ]);
   const host = byId("brain-host");
   if (!host) return;
   clear(host);
-  // At most HARNESS_CAP harnesses may capture at once — enforced here by greying
-  // out the Attach buttons once the cap is reached (detaching one re-enables them).
-  const HARNESS_CAP = 2;
-  const capReached = [cc, aider, codex, gemini, cont, openclaw, cline, cursor, opendevin, copilot].filter(s => s && s.attached).length >= HARNESS_CAP;
-  // One row per detected harness — the Concierge auto-mounts whichever it finds.
-  function row(connected, name, detail, toggle) {
-    const head = node("div", "model");
-    const d = node("span", "dot", "");
-    d.style.background = connected ? "var(--led)" : "var(--faint)";
-    d.style.boxShadow = connected ? "0 0 8px var(--led)" : "none";
-    head.append(d, node("span", "", name));
-    if (toggle) head.append(toggle);
-    const det = node("div", "eyebrow", detail);
-    det.style.color = "var(--faint)";
-    det.style.margin = "2px 0 8px";
-    host.append(head, det);
-  }
+  // No attach cap: any number of harnesses can capture / drive the Concierge at once
+  // (needed for multi-AI scenarios like the arena).
   const declared = meta.mounted_model && meta.mounted_model !== "manual mount" && meta.mounted_model !== "not declared";
-  // Every harness the Concierge supports gets a row — detected ones show their
-  // session counts and a capture toggle; undetected ones read "not detected". This
-  // list grows as new adapters are added. `hostDriver` marks the MCP host (Claude
-  // Code), which drives the Concierge rather than being read off disk.
-  function harnessRow(st, key, label, hostDriver) {
-    const available = !!(st && st.available);
-    const attached = !!(st && st.attached);
-    const n = (st && st.session_count) || 0, t = (st && st.transcript_count) || 0;
-    let name, detail;
-    if (!available) {
-      name = label + " · not detected";
-      detail = "not detected — run " + label + " and its sessions will appear here to capture";
-    } else if (hostDriver) {
-      name = label + " · connected";
-      detail = (attached ? "capturing" : "detected — not attached") + " · " + n + " session" + (n === 1 ? "" : "s") + " · drives the Concierge via MCP";
-    } else {
-      name = label + " · " + (attached ? "capturing" : "detected");
-      detail = n + " session" + (n === 1 ? "" : "s") + " across " + t + " transcript" + (t === 1 ? "" : "s") + (attached ? " · ingesting into memory" : " · attach to capture into memory");
-    }
-    let controls = null;
-    if (available) {
-      controls = node("div", "");
-      controls.style.cssText = "margin-left:auto;display:flex;gap:6px;align-items:center;";
-      // Manual one-time backfill of this harness's prior history (loading no longer
-      // auto-ingests it). Runs in the background on the server.
-      const ingest = node("button", "tool-button", "Ingest");
-      ingest.style.cssText = "padding:2px 12px;font-size:12px;";
-      ingest.title = "Backfill all of " + label + "'s past sessions into memory now (one-time).";
-      ingest.addEventListener("click", () => safely(async () => {
-        await postJson("/api/" + key + "/ingest", {});
-        notice("Ingesting " + label + " history in the background — watch the System Console.");
-      }));
-      const btn = node("button", "tool-button", attached ? "Detach" : "Attach");
-      btn.style.cssText = "padding:2px 12px;font-size:12px;";
-      if (!attached && capReached) {
-        btn.disabled = true;
-        btn.title = "Capture limit reached (" + HARNESS_CAP + " max) — detach another harness first.";
-      } else {
-        btn.addEventListener("click", () => safely(async () => {
-          await postJson("/api/" + key + (attached ? "/detach" : "/attach"), {});
-          await loadBrainHost();
-        }));
-      }
-      controls.append(ingest, btn);
-    }
-    row(available, name, detail, controls);
-  }
   // The MCP host first. If a model other than Claude Code is declared as the mount,
   // show it as the connected host; otherwise show the Claude Code harness row.
   if (!cc.available && declared) {
-    row(true, meta.mounted_model + " · mounted", "drives the Concierge via MCP");
+    brainHostRow(host, true, meta.mounted_model + " · mounted", "drives the Concierge via MCP");
   } else {
-    harnessRow(cc, "claude-code", "Claude Code", true);
+    brainHarnessRow(host, cc, "claude-code", "Claude Code", true);
   }
   // Every supported file-based harness, detected or not.
-  harnessRow(aider, "aider", "Aider");
-  harnessRow(codex, "codex", "Codex");
-  harnessRow(gemini, "gemini", "Gemini");
-  harnessRow(cont, "continue", "Continue");
-  harnessRow(openclaw, "openclaw", "OpenClaw");
-  harnessRow(cline, "cline", "Cline");
-  harnessRow(cursor, "cursor", "Cursor");
-  harnessRow(opendevin, "opendevin", "OpenDevin");
-  harnessRow(copilot, "copilot", "Copilot");
+  BRAIN_HARNESSES.forEach(([key, label], i) => brainHarnessRow(host, found[i], key, label));
 }
 async function loadBrainMetrics() {
   loadBrainHost();
-  let data; try { data = await getJson("/api/brain/metrics"); } catch (e) { return; }
+  loadBrainResidents();
+  let data; try { data = await getJson("/api/brain/metrics"); } catch { return; }
   const baseline = data.baseline || {};
   // Panel A — engine status card: connection dot + engine name + base_url.
   const dot = document.querySelector("#brain-engine .dot");
@@ -1938,9 +2004,399 @@ let brainPoll = null;
 function startBrainPoll() { stopBrainPoll(); quietly(loadBrainMetrics); brainPoll = setInterval(() => quietly(loadBrainMetrics), 4000); }
 function stopBrainPoll() { if (brainPoll) { clearInterval(brainPoll); brainPoll = null; } }
 
+// ── Homestead: render the user's default land in a sandboxed iframe ────────────
+// A "land" is a pinned, self-contained HTML site (see GET /api/homestead/lands). We render it
+// through the same canvas-preview path Studio uses — POST /api/canvas/open → a sandboxed,
+// null-origin iframe at /canvas-preview/<token>/ — and hot-reload it when its files change. No
+// Phaser on the main app page (it crashes under the shell's farbled canvas/WebGL). With no
+// pinned land yet, we show an empty state that points at Studio.
+const HomesteadLand = (function () {
+  let poll = null, feed = null, token = null, mtime = 0, bust = 0, sinceSeq = 0, landCaps = null, landFolder = null, landName = "";
+  let frameWin = null, bridgeHandler = null;
+
+  // The capability bridge (HOMESTEAD_CAPABILITY_BRIDGE.md 2a + 2b). The land is a sandboxed,
+  // null-origin iframe: it can't reach /api/* and holds no CSRF token. It posts rpc requests
+  // to us (the trusted parent); we perform them — capability-gated, path-guarded server-side —
+  // and reply. fs.* are granted (the land editing its own bytes); egress/exec verbs are
+  // default-deny in this phase. Messages are source-pinned to the one land frame.
+  const FS_WRITE_CAP = 4 * 1024 * 1024;   // 4 MiB per write, host-side size cap
+  let rpcWindowStart = 0, rpcCount = 0;
+  function rateOk() {
+    const now = Date.now();
+    if (now - rpcWindowStart > 1000) { rpcWindowStart = now; rpcCount = 0; }
+    rpcCount += 1;
+    return rpcCount <= 40;                 // ≤40 rpc/s per land
+  }
+  function reply(id, ok, payload) {
+    if (!frameWin) return;
+    const msg = ok ? { concierge: "rpc-reply", id, ok: true, result: payload }
+                   : { concierge: "rpc-reply", id, ok: false, error: payload };
+    try { frameWin.postMessage(msg, "*"); } catch (e) { keepQuiet("message to the land frame", e); }
+  }
+  // Presence topic id: the land's NETWORK identity (stable across peers), not the per-peer local
+  // folder name. IPNS is preferred (survives republish); CID is the fallback; folder name is a
+  // last resort for an unpublished, single-user land.
+  function presenceLandId() {
+    return (landCaps && (landCaps.ipns || landCaps.cid)) || landName || "";
+  }
+  async function handleRpc(id, verb, args) {
+    args = args || {};
+    if (!rateOk()) { reply(id, false, { code: "rate_limited", message: "too many requests" }); return; }
+    try {
+      if (verb === "fs.read") {
+        const path = String(args.path || "");
+        const r = await getJson("/api/canvas/file?token=" + encodeURIComponent(token) + "&path=" + encodeURIComponent(path));
+        reply(id, true, r);
+      } else if (verb === "fs.readb64") {
+        // Binary-safe read (base64) so the land can pull a sprite's bytes into a data: URL and
+        // read its pixels in-frame (sprite → 3D voxel avatar). Same folder-fenced canvas dir.
+        const path = String(args.path || "");
+        const r = await getJson("/api/canvas/fileb64?token=" + encodeURIComponent(token) + "&path=" + encodeURIComponent(path));
+        reply(id, true, r);
+      } else if (verb === "fs.list") {
+        const r = await getJson("/api/canvas/files?token=" + encodeURIComponent(token));
+        reply(id, true, r);
+      } else if (verb === "fs.write") {
+        const content = typeof args.content === "string" ? args.content : "";
+        if (content.length > FS_WRITE_CAP) { reply(id, false, { code: "too_large", message: "write exceeds size cap" }); return; }
+        const body = { token, path: String(args.path || "index.html"), content };
+        if (args.base64) body.base64 = true;
+        if (typeof args.pos === "number") body.pos = args.pos;
+        const r = await postJson("/api/canvas/write", body);
+        // A land saving its OWN state (e.g. placements.json from edit-layout) must not trigger a
+        // self-reload — that would drop edit mode / character control. Advance the poll baseline
+        // past our own write so startPoll doesn't see it as an external change.
+        try { const mt = await getJson("/api/canvas/mtime?token=" + encodeURIComponent(token)); if (mt && mt.mtime) mtime = mt.mtime; } catch (e) { keepQuiet("canvas mtime", e); }
+        reply(id, true, r);
+      } else if (verb === "session.info") {
+        // The land asks who's viewing, to show/hide its authoring tools. This host only serves the
+        // owner's own lands, so editing is granted; foreign viewers never reach this code.
+        reply(id, true, landCaps || { can_edit: false, pinned: false, cid: null, ipns: null });
+      } else if (verb === "land.publish") {
+        // Owner-only, consent-gated egress: re-publish the current land folder → a NEW CID (IPNS
+        // advances). The sandboxed land cannot do egress, so the host performs it (password +
+        // review happen here, in the trusted Studio). Returns { cid, ipns } on success.
+        try { reply(id, true, await republishLand()); }
+        catch (e) { reply(id, false, { code: (e && e.code) || "publish_failed", message: String((e && e.message) || e) }); }
+      } else if (verb === "assets.open") {
+        // The land asks the host to open the asset-library picker for THIS land (owner context).
+        openAssetPicker(); reply(id, true, { ok: true });
+      } else if (verb === "asset.anchor") {
+        // The sandboxed land can't read its own asset pixels (opaque origin taints the canvas), so
+        // it asks the host for the asset's ground-contact column. The server measures it (trim_png)
+        // and returns `ax` in 0..1; the land anchors the sprite there so edge-walls sit flush.
+        try {
+          const r = await getJson("/api/assets?file=" + encodeURIComponent(String(args.file || "")));
+          reply(id, true, { ax: (r && typeof r.ax === "number") ? r.ax : 0.5 });
+        } catch { reply(id, true, { ax: 0.5 }); }
+      } else if (verb === "presence.publish") {
+        // Live multiplayer presence: broadcast this viewer's position beacon to the land's peers.
+        // Scope by the land's NETWORK identity (IPNS/CID) so different peers who each hold their own
+        // local copy of the same shared land land on the SAME topic (local folder names differ per peer).
+        // The host stamps identity server-side; the beacon is ephemeral (never stored in the DAG).
+        try { await postJson("/api/homestead/presence", { land: presenceLandId(), beacon: (args && args.beacon) || {} }); reply(id, true, { ok: true }); }
+        catch (e) { reply(id, false, { code: "presence_failed", message: String((e && e.message) || e) }); }
+      } else if (verb === "presence.poll") {
+        // Drain other viewers' beacons for this land (own excluded server-side).
+        try { reply(id, true, await getJson("/api/homestead/presence?land=" + encodeURIComponent(presenceLandId()))); }
+        catch { reply(id, true, { beacons: [] }); }
+      } else {
+        // Default-deny: remaining egress (peer.*) and execution (resident.run) are not granted in
+        // this phase. They land here so a land gets a clean, documented refusal.
+        reply(id, false, { code: "denied", message: "capability " + verb + " not granted" });
+      }
+    } catch (e) {
+      reply(id, false, { code: "error", message: String((e && e.message) || e) });
+    }
+  }
+
+  // Ask the owner for the store password (masked), host-side. Resolves the value, or null on cancel.
+  function askStorePassword(title) {
+    return new Promise(function (resolve) {
+      const overlay = node("div", "pw-overlay");
+      overlay.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(4,7,16,.6);";
+      const card = node("div", "pw-card");
+      card.style.cssText = "background:#10182e;border:1px solid #3a5cff66;border-radius:12px;padding:18px 20px;min-width:300px;color:#cfe0ff;font:13px/1.5 system-ui,sans-serif;";
+      card.append(node("div", "pw-title", title || "Store password"));
+      card.append(node("div", "pin-hint", "Publishing is egress — your store password authorizes it."));
+      const form = node("form", "pform");
+      const input = node("input"); input.type = "password"; input.placeholder = "store password"; input.autocomplete = "current-password";
+      const row = node("div"); row.style.cssText = "display:flex;gap:8px;margin-top:10px;";
+      const ok = node("button", "pbtn", "Publish"); ok.type = "submit";
+      const cancel = node("button", "pbtn", "Cancel"); cancel.type = "button";
+      row.append(ok, cancel); form.append(input, row); card.append(form); overlay.append(card);
+      document.body.append(overlay);
+      function done(v) { try { overlay.remove(); } catch (e) { keepQuiet("remove the prompt overlay", e); } resolve(v); }
+      form.addEventListener("submit", function (e) { e.preventDefault(); const v = input.value; input.value = ""; done(v || null); });
+      cancel.addEventListener("click", function () { input.value = ""; done(null); });
+      setTimeout(function () { try { input.focus(); } catch (e) { keepQuiet("focus the prompt", e); } }, 0);
+    });
+  }
+
+  // Re-publish the current land to IPFS → new CID, IPNS advances. Egress is consent-gated (store
+  // password + deployment review) and happens HERE in the trusted host, never in the sandboxed land.
+  // Mirrors the Studio publish pipeline: refresh manifest → deploy-plan (review) → site/publish.
+  async function republishLand() {
+    if (!landFolder) throw Object.assign(new Error("No land open."), { code: "no_land" });
+    // The land's concierge-land.json is already signed from creation and travels in the folder, so
+    // re-publishing just re-adds the folder. Review the deployment (publish to the user's IPFS/IPNS).
+    const plan = await postJson("/api/site/deploy-plan", { name: landName, folder: landFolder, kind: "land", platform: "ipfs" });
+    if (!plan || !plan.review_token) throw Object.assign(new Error("Could not review the land for publishing."), { code: "review_failed" });
+    // Owner authorizes the egress with the store password.
+    const password = await askStorePassword("Publish land update");
+    if (!password) throw Object.assign(new Error("Cancelled."), { code: "cancelled" });
+    const res = await postJson("/api/site/publish", { review_token: plan.review_token, password: password });
+    if (landCaps) { landCaps.pinned = true; landCaps.cid = res.cid || landCaps.cid; landCaps.ipns = res.ipns || landCaps.ipns; }
+    return { cid: res.cid, ipns: res.ipns, url: res.url };
+  }
+
+  // Asset library picker (MVP): list <store>/canvas/assets/, pick one, copy it into the current
+  // land, and tell the land it arrived. Opened from the Studio button or the in-land assets.open verb.
+  // Category for an asset, derived from its name prefix (so the growing library stays browsable).
+  function assetCategory(name) {
+    const n = String(name || "");
+    if (n.startsWith("block_")) return "Blocks";
+    if (n.startsWith("road_") || n.endsWith("_road")) return "Roads";
+    if (n.startsWith("building_")) return "Buildings";
+    if (n.startsWith("furniture_")) return "Furniture";
+    if (n.toLowerCase().startsWith("tree_") || n.startsWith("Tree")) return "Trees";
+    if (n.startsWith("bush_")) return "Bushes";
+    if (n.startsWith("rock_")) return "Rocks";
+    return "Other";
+  }
+  async function openAssetPicker() {
+    if (!token) { notice("Open a land first."); return; }
+    let data; try { data = await getJson("/api/assets"); } catch { notice("Could not load the asset library."); return; }
+    const assets = (data && data.assets) || [];
+    const overlay = node("div", "pw-overlay");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(4,7,16,.6);";
+    const card = node("div", "pw-card");
+    card.style.cssText = "background:#10182e;border:1px solid #3a5cff66;border-radius:12px;padding:16px 18px;width:min(860px,92vw);max-height:84vh;display:flex;flex-direction:column;color:#cfe0ff;font:13px/1.5 system-ui,sans-serif;";
+    card.append(node("div", "pw-title", "Inject asset — " + assets.length + " in library"));
+    if (!assets.length) card.append(node("div", "pin-hint", "No assets yet. Put image files in your store's canvas/assets/ folder."));
+    // search box
+    const search = node("input"); search.type = "text"; search.placeholder = "Search assets…";
+    search.style.cssText = "width:100%;box-sizing:border-box;margin:8px 0;padding:7px 10px;border-radius:7px;border:1px solid #3a5cff55;background:#0b1224;color:#cfe0ff;font:13px system-ui;";
+    card.append(search);
+    // category chips (only those present), "All" first
+    const cats = ["All"]; assets.forEach(a => { const c = assetCategory(a.name); if (cats.indexOf(c) < 0) cats.push(c); });
+    let activeCat = "All", query = "";
+    const chipRow = node("div"); chipRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;";
+    const chipEls = {};
+    function paintChips() { cats.forEach(c => { const on = c === activeCat; chipEls[c].style.background = on ? "#2a48b8" : "#142043"; chipEls[c].style.borderColor = on ? "#6f8dff" : "#3a5cff44"; }); }
+    cats.forEach(c => { const chip = node("button", null, c); chip.style.cssText = "cursor:pointer;border:1px solid #3a5cff44;border-radius:14px;padding:3px 12px;background:#142043;color:#cfe0ff;font:12px system-ui;";
+      chip.addEventListener("click", () => { activeCat = c; paintChips(); applyFilter(); }); chipEls[c] = chip; chipRow.append(chip); });
+    card.append(chipRow); paintChips();
+    // scrollable thumbnail grid
+    const grid = node("div"); grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;overflow:auto;padding:2px;flex:1;";
+    const tiles = [];
+    assets.forEach(a => {
+      const tile = node("button"); tile.style.cssText = "cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:4px;border:1px solid #3a5cff33;border-radius:8px;padding:6px 4px;background:#0e1730;color:#cfe0ff;";
+      const box = node("div"); box.style.cssText = "width:84px;height:84px;display:flex;align-items:center;justify-content:center;border-radius:5px;background:#182642;background-image:linear-gradient(45deg,#1b2a4a 25%,transparent 25%),linear-gradient(-45deg,#1b2a4a 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#1b2a4a 75%),linear-gradient(-45deg,transparent 75%,#1b2a4a 75%);background-size:16px 16px;background-position:0 0,0 8px,8px -8px,-8px 0;overflow:hidden;";
+      const img = node("img"); img.alt = ""; img.loading = "lazy"; img.decoding = "async";
+      img.style.cssText = "max-width:82px;max-height:82px;image-rendering:pixelated;";
+      img.src = "/api/assets?file=" + encodeURIComponent(a.file) + "&raw=1";   // raw image bytes + native lazy loading
+      box.append(img);
+      const lbl = node("div", null, a.name); lbl.style.cssText = "font:10px system-ui;max-width:88px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.85;";
+      tile.append(box, lbl);
+      tile.addEventListener("click", () => { overlay.remove(); injectAsset(a); });
+      tile._name = String(a.name || "").toLowerCase(); tile._cat = assetCategory(a.name);
+      tiles.push(tile); grid.append(tile);
+    });
+    function applyFilter() { tiles.forEach(t => { const okC = activeCat === "All" || t._cat === activeCat; const okQ = !query || t._name.indexOf(query) >= 0; t.style.display = (okC && okQ) ? "flex" : "none"; }); }
+    search.addEventListener("input", () => { query = search.value.trim().toLowerCase(); applyFilter(); });
+    card.append(grid);
+    const close = node("button", "pbtn", "Close"); close.style.cssText = "margin-top:12px;align-self:flex-end;"; close.addEventListener("click", () => overlay.remove());
+    card.append(close);
+    overlay.append(card); document.body.append(overlay);
+    setTimeout(() => search.focus(), 50);
+  }
+  async function injectAsset(asset) {
+    try {
+      const file = asset.file;
+      // Write the raw bytes into the land folder. Grounding (transparent-padding trim) happens once,
+      // at serve time: the land requests props/buildings with `?trim=1`. Nothing to trim here.
+      const r = await getJson("/api/assets?file=" + encodeURIComponent(file));
+      if (!r || !r.base64) { notice("Could not read that asset."); return; }
+      const base = String(file).split("/").pop();
+      await postJson("/api/canvas/write", { token, path: base, content: r.base64, base64: true });
+      // Don't let our own write self-reload the iframe (would drop edit mode / control).
+      try { const mt = await getJson("/api/canvas/mtime?token=" + encodeURIComponent(token)); if (mt && mt.mtime) mtime = mt.mtime; } catch (e) { keepQuiet("canvas mtime", e); }
+      // Tell the land the bytes arrived. Characters carry media (sheet grid + animations) so the
+      // land spawns them as live, controllable, animated characters; plain images drop as props.
+      const kind = (base.startsWith("road_") || /^(road|desert_road|snow_road|volcanic_road)\.png$/i.test(base)) ? "road" : (asset.kind || "image");
+      emit({ type: "asset_injected", file: base, kind, media: asset.media || null });
+      notice("Injected " + (asset.name || base) + " — drag it in Edit Layout to position it.");
+    } catch (e) { notice("Inject failed: " + ((e && e.message) || e)); }
+  }
+
+  function teardown() {
+    if (poll) { clearInterval(poll); poll = null; }
+    if (feed) { clearInterval(feed); feed = null; }
+    if (bridgeHandler) { window.removeEventListener("message", bridgeHandler); bridgeHandler = null; }
+    frameWin = null; sinceSeq = 0;
+  }
+
+  async function open(container) {
+    if (!container) return;
+    teardown();
+    let data = null;
+    try { data = await getJson("/api/homestead/lands"); }
+    catch { renderMessage(container, "Couldn’t load your lands.", "Is the node running?"); return; }
+    const lands = (data && data.lands) || [];
+    if (!lands.length) { renderEmpty(container); return; }
+    const land = lands.find(l => l.is_default) || lands[0];
+    await renderLand(container, land, lands);
+  }
+
+  async function renderLand(container, land, lands) {
+    let res = null;
+    // peek:true — viewing a land must NOT hijack Studio's active project / MCP write target.
+    try { res = await postJson("/api/canvas/open", { folder: land.folder, peek: true }); } catch { res = null; }
+    if (!res || !res.token) {
+      renderMessage(container, "“" + (land.name || "This land") + "” has no renderable files yet.",
+        "Open it in Studio and add an index.html.");
+      return;
+    }
+    teardown();
+    token = res.token; mtime = res.mtime || 0;
+    // This viewer only ever serves the OWNER's own lands (/api/homestead/lands), so editing is
+    // granted here; a foreign viewer of a pinned land has no host at all and never gets this.
+    landCaps = { can_edit: true, pinned: !!land.pinned, cid: land.cid || null, ipns: land.ipns || null };
+    landFolder = land.folder || null; landName = land.folder_name || land.name || "land";
+
+    const wrap = node("div", "homestead-land");
+    wrap.style.cssText = "display:flex;flex-direction:column;width:100%;height:100%;min-height:520px;";
+
+    const bar = node("div", "homestead-land-bar");
+    bar.style.cssText = "display:flex;align-items:center;gap:10px;padding:6px 12px;color:#9fb4ff;font:12px/1.4 system-ui,sans-serif;";
+    bar.append(node("span", null, "🌐 " + (land.name || "Land")));
+    if (lands.length > 1) {
+      const sel = document.createElement("select");
+      sel.style.cssText = "background:#10182e;color:#cfe0ff;border:1px solid #3a5cff66;border-radius:6px;padding:3px 6px;font:12px system-ui;";
+      lands.forEach(l => {
+        const o = document.createElement("option");
+        o.value = l.folder; o.textContent = l.name + (l.is_default ? " · default" : ""); o.selected = l.folder === land.folder;
+        sel.append(o);
+      });
+      sel.addEventListener("change", () => {
+        const next = lands.find(l => l.folder === sel.value) || land;
+        // Persist the choice via the Homestead's own pointer (decoupled from Studio's .active),
+        // and move the "· default" marker so the dropdown reflects the new default immediately.
+        if (next.folder_name) quietly(() => postJson("/api/homestead/default-land", { folder_name: next.folder_name }));
+        lands.forEach(l => { l.is_default = l.folder === next.folder; });
+        quietly(() => renderLand(container, next, lands));
+      });
+      bar.append(sel);
+    }
+    if (!res.has_index) bar.append(node("span", null, "· no index.html yet"));
+    const injectBtn = node("button", null, "⊕ Inject Asset");
+    injectBtn.style.cssText = "margin-left:auto;background:#142043;color:#cfe0ff;border:1px solid #3a5cff66;border-radius:6px;padding:4px 10px;font:12px system-ui;cursor:pointer;";
+    injectBtn.addEventListener("click", openAssetPicker);
+    bar.append(injectBtn);
+
+    const frame = document.createElement("iframe");
+    frame.className = "homestead-land-frame";
+    frame.setAttribute("title", "Homestead land");
+    // Mirror the sandbox the server already enforces via PREVIEW_CSP (null origin, scripts ok).
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.style.cssText = "flex:1;width:100%;border:0;background:#0e1426;";
+    frame.src = "/canvas-preview/" + token + "/?t=" + (++bust);
+
+    wrap.append(bar, frame);
+    container.replaceChildren(wrap);
+    frameWin = frame.contentWindow;
+    startBridge(frame);
+    startPoll(frame);
+    startFeed();
+  }
+
+  // 2a: accept rpc requests only from this land's frame (source-pinning); the opaque origin
+  // means we can't target a specific origin, so source identity is the only guard.
+  function startBridge(frame) {
+    bridgeHandler = function (e) {
+      if (e.source !== frame.contentWindow) return;
+      const m = e.data;
+      if (!m || typeof m !== "object" || m.concierge !== "rpc" || typeof m.id !== "string") return;
+      handleRpc(m.id, String(m.verb || ""), m.args);
+    };
+    window.addEventListener("message", bridgeHandler);
+  }
+
+  // 2a event feed: the parent polls the node and postMessages the feed into the land, so the
+  // sandbox animates residents/events without ever touching /api/* or carrying a CSRF token.
+  function emit(ev) { if (frameWin) { try { frameWin.postMessage(Object.assign({ concierge: "event" }, ev), "*"); } catch (e) { keepQuiet("event to the land frame", e); } } }
+  function startFeed() {
+    const tickEvents = async () => {
+      try {
+        const d = await getJson("/api/homestead/events?since=" + sinceSeq);
+        if (d && typeof d.next_seq === "number") sinceSeq = d.next_seq;
+        (d && d.events || []).forEach(ev => emit(ev));
+      } catch (e) { keepQuiet("homestead events", e); }
+    };
+    const tickResidents = async () => {
+      try {
+        const d = await getJson("/api/homestead/residents");
+        const residents = (d && d.residents) || [];
+        if (residents.length) emit({ type: "resident_status", residents });
+      } catch (e) { keepQuiet("homestead residents", e); }
+    };
+    tickEvents(); tickResidents();
+    feed = setInterval(() => { tickEvents(); tickResidents(); }, 1800);
+  }
+
+  function startPoll(frame) {
+    if (poll) clearInterval(poll);
+    poll = setInterval(async () => {
+      let r = null;
+      try { r = await getJson("/api/canvas/mtime?token=" + encodeURIComponent(token)); } catch { return; }
+      if (r && r.mtime && r.mtime !== mtime) { mtime = r.mtime; frame.src = "/canvas-preview/" + token + "/?t=" + (++bust); frameWin = frame.contentWindow; }
+    }, 1500);
+  }
+
+  function renderEmpty(container) {
+    const box = node("div", "homestead-empty");
+    box.style.cssText = "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;width:100%;height:100%;min-height:520px;text-align:center;color:#cfe0ff;font-family:system-ui,sans-serif;padding:32px;";
+    box.append(node("div", null, "🏞️"));
+    const h = node("div", null, "No lands yet"); h.style.cssText = "font-size:18px;color:#f0c767;";
+    const p = node("div", null, "A land is a self-contained site you build and pin. Start from a land template, then pin it from Studio — it appears here.");
+    p.style.cssText = "max-width:440px;font-size:13px;line-height:1.6;opacity:0.85;";
+    const status = node("div", null, ""); status.style.cssText = "font-size:12px;opacity:0.8;min-height:16px;";
+    const btn = node("button", null, "Create a starter land →");
+    btn.style.cssText = "margin-top:6px;background:#f0c767;color:#10131c;border:0;border-radius:8px;padding:9px 16px;font:600 13px system-ui;cursor:pointer;";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true; status.textContent = "Creating…";
+      try {
+        const name = (window.prompt && window.prompt("Name your land:", "My Homestead")) || "My Homestead";
+        await postJson("/api/canvas/new", { name, kind: "land" });
+        status.textContent = "Created — opening in Studio to build & pin it.";
+        showView("canvas"); quietly(window.cvLoadSites);
+      } catch { status.textContent = "Couldn’t create the land."; btn.disabled = false; }
+    });
+    const alt = node("button", null, "Open Studio");
+    alt.style.cssText = "background:transparent;color:#9fb4ff;border:1px solid #3a5cff55;border-radius:8px;padding:8px 14px;font:13px system-ui;cursor:pointer;";
+    alt.addEventListener("click", () => showView("canvas"));
+    const row = node("div", null); row.style.cssText = "display:flex;gap:10px;align-items:center;";
+    row.append(btn, alt);
+    box.append(h, p, row, status);
+    container.replaceChildren(box);
+  }
+
+  function renderMessage(container, title, sub) {
+    const box = node("div", "homestead-empty");
+    box.style.cssText = "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;width:100%;height:100%;min-height:520px;text-align:center;color:#cfe0ff;font-family:system-ui,sans-serif;padding:32px;";
+    const h = node("div", null, title); h.style.cssText = "font-size:16px;color:#f0c767;";
+    const p = node("div", null, sub || ""); p.style.cssText = "max-width:440px;font-size:13px;line-height:1.6;opacity:0.85;";
+    box.append(h, p);
+    container.replaceChildren(box);
+  }
+
+  return { open, teardown };
+})();
+
 document.querySelectorAll("[data-view]").forEach(button => button.addEventListener("click", () => {
   showView(button.dataset.view);
-  stopDiscPoll(); walletStopPoll(); stopBrainPoll(); // only poll these while their tab is open
+  stopDiscPoll(); window.walletStopPoll(); stopBrainPoll(); HomesteadLand.teardown(); // only poll these while their tab is open
   // The Graph tab is now a file tree of your memory (Month ▸ Day ▸ Session ▸ Record),
   // built from the same /api/names path as Records.
   if (button.dataset.view === "graph") quietly(loadGraphTree);
@@ -1950,9 +2406,93 @@ document.querySelectorAll("[data-view]").forEach(button => button.addEventListen
   // Tab-switch loads run in the background (quietly) so the view appears instantly
   // and fills in — never a blocking spinner while the server responds.
   if (button.dataset.view === "network") { startDiscPoll(); }
-  if (button.dataset.view === "canvas") quietly(cvLoadSites);
-  if (button.dataset.view === "wallet") { quietly(walletInit); walletStartPoll(); }
+  if (button.dataset.view === "canvas") quietly(window.cvLoadSites);
+  if (button.dataset.view === "wallet") { quietly(window.walletInit); window.walletStartPoll(); }
   if (button.dataset.view === "updates") quietly(loadUpdateStatus);
   if (button.dataset.view === "brain") startBrainPoll();
+  // Homestead: render the user's default *land* (a pinned, self-contained HTML site) in a
+  // sandboxed iframe via the proven canvas-preview path. The old main-page Phaser mount
+  // crashed under the app shell's farbled canvas/WebGL, so it's no longer booted here.
+  if (button.dataset.view === "homestead") {
+    quietly(() => HomesteadLand.open(byId("homestead-viewport")));
+  }
+  // Atlas: draw the engine-neutral world map (islands in an ocean) from /api/atlas.
+  if (button.dataset.view === "atlas") quietly(loadAtlas);
 }));
+
+// ── Atlas (Phase 6): islands in an ocean, engine-neutral ──────────────────────
+// Reads /api/atlas (which crawls stamped concierge-land.json manifests), plots each
+// land as an island scaled into the SVG, draws portal links, and exposes the geo
+// Anonymity Switch (default off = ocean). Same-renderer links read as land bridges;
+// cross-renderer links read as portals (dashed) — the engine boundary, visualised.
+async function loadAtlas() {
+  const svg = byId("atlas-svg");
+  if (!svg) return;
+  let data;
+  try {
+    const res = await fetch("/api/atlas", { headers: { Accept: "application/json" } });
+    if (!res.ok) return;
+    data = await res.json();
+  } catch { return; }
+  const islands = (data && data.islands) || [];
+  const span = (data && data.ocean_span) || 1000;
+  const optin = byId("atlas-geo-optin");
+  if (optin) optin.checked = !!(data && data.geo_opt_in);
+  const empty = byId("atlas-empty");
+  if (empty) empty.style.display = islands.length ? "none" : "block";
+
+  const W = 600, H = 360, pad = 30;
+  // Map atlas coords [-span, span] → SVG [pad, W-pad] / [pad, H-pad].
+  const sx = (x) => pad + ((x + span) / (2 * span)) * (W - 2 * pad);
+  const sy = (y) => pad + ((y + span) / (2 * span)) * (H - 2 * pad);
+  const byName = {};
+  islands.forEach((is) => { byName[is.name] = is; });
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  let out = '<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="#0a1430"/>';
+  // Portal / bridge links first, so islands draw on top.
+  islands.forEach((is) => {
+    (is.portals || []).forEach((p) => {
+      const t = String((p && p.target) || "");
+      if (t.indexOf("land:") !== 0) return;
+      const other = byName[t.slice("land:".length)];
+      if (!other) return;
+      const sameEngine = other.renderer === is.renderer;
+      out += '<line x1="' + sx(is.x) + '" y1="' + sy(is.y) + '" x2="' + sx(other.x) +
+        '" y2="' + sy(other.y) + '" stroke="' + (sameEngine ? "#3a8cff" : "#9b6cff") +
+        '" stroke-width="1.5"' + (sameEngine ? "" : ' stroke-dasharray="4 3"') + ' opacity="0.7"/>';
+    });
+  });
+  islands.forEach((is) => {
+    const cx = sx(is.x), cy = sy(is.y);
+    const is3d = is.renderer === "babylon3d";
+    const fill = is3d ? "#4a2f6b" : "#2f8f7c";
+    out += '<circle cx="' + cx + '" cy="' + cy + '" r="' + (is.is_self ? 11 : 8) + '" fill="' + fill +
+      '" stroke="' + (is.is_self ? "#f0c767" : "#ffffff") + '" stroke-width="2" opacity="0.95"/>';
+    out += '<text x="' + cx + '" y="' + (cy + 22) + '" fill="#cfe0ff" font-size="11" text-anchor="middle" font-family="system-ui, sans-serif">' +
+      esc(is.name) + ' · ' + (is3d ? "3D" : "2D") + '</text>';
+  });
+  const drawn = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg">' + out + "</svg>", "image/svg+xml");
+  svg.replaceChildren(...Array.from(drawn.documentElement.childNodes).map((child) => document.importNode(child, true)));
+}
+
+// The geo Anonymity Switch: opting in lets the Atlas place lands at the real location.
+(function wireAtlasAnonymity() {
+  const optin = byId("atlas-geo-optin");
+  if (!optin) return;
+  optin.addEventListener("change", async () => {
+    try {
+      await postJson("/api/atlas/anonymity", { geo_opt_in: optin.checked });
+    } catch { /* leave the box; loadAtlas re-syncs from the server */ }
+    loadAtlas();
+  });
+})();
 // graph-filter input handled by the delegated input listener.
+
+// Called by name from outside this file: by index.html's data-close / data-onopen
+// attributes, and by studio.js and wallet.js, which load after it.
+Object.assign(window, {
+  closeRecordModal, commandHelp, fmtWhen, focusNetworkName, loadMeta, loadNames, loadRooms,
+  openIngestModal, openProfileBundle, pollActivity, showThreadPicker,
+});

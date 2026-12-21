@@ -10,6 +10,7 @@ pub(crate) mod commands; // pure REPL command parsing
 pub mod config; // TOML config: [trace], [model], backend env keys
 pub mod dag; // reachable_from traversal
 pub(crate) mod design; // deterministic frontend-design anti-pattern rules (ported from Impeccable)
+pub mod desk; // the resident's headless seat at a session (AI-partner P2)
 pub(crate) mod diagnostics; // deterministic per-file syntax/structure checks
 pub mod gc; // Phase 5.3 — retention/GC: trim the checkpoint chain, sweep orphans
 pub mod hamt; // Phase A.5 — sharded content-addressed map (IPLD HAMT) for the day tier

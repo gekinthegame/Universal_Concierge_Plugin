@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk</title>
+<!--
+  The desk chat window: one resident, one conversation, its own browser window.
+  Opened from the Brain tab (window.open) so it stays up while the user works in any
+  tab of the main app. It talks to the node over two routes only:
+    POST /api/homestead/desk  {name, task, mode}  → the resident's .agent inbox
+    GET  /api/homestead/desk?name=                → latest .agentresult + live status
+  The resident process does the thinking (a real session turn on the node's local
+  model — see crates/resident and mem::desk); this page just hands it tasks and shows
+  what came back. In world mode the answer is also a walk on the Homestead land.
+-->
+<style>
+  :root {
+    --bg: #10131c; --panel: #171b27; --line: #262c3d; --ink: #e8ecf5; --faint: #8b93a7;
+    --gold: #f0c767; --led: #7dd87d; --red: #ff6b6b; --me: #223052; --them: #1d2230;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink);
+    font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--panel);
+    display: flex; align-items: center; gap: 10px; flex: none; }
+  header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
+  header .dot.on { background: var(--led); box-shadow: 0 0 8px var(--led); }
+  header .dot.busy { background: var(--gold); box-shadow: 0 0 8px var(--gold); }
+  header h1 { font: 600 14px system-ui; margin: 0; color: var(--gold); }
+  header .sub { font: 11px var(--mono); color: var(--faint); margin-left: auto; text-align: right; white-space: nowrap; }
+  #log { flex: 1 1 auto; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 86%; padding: 8px 11px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
+  .msg.me { align-self: flex-end; background: var(--me); border-bottom-right-radius: 4px; }
+  .msg.them { align-self: flex-start; background: var(--them); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .msg.act { align-self: flex-start; background: transparent; border: 1px dashed var(--gold); color: var(--gold); font: 12px var(--mono); }
+  .msg.err { align-self: flex-start; background: transparent; border: 1px dashed var(--red); color: var(--red); font: 12px var(--mono); }
+  .msg.wait { align-self: flex-start; color: var(--faint); font: 12px var(--mono); }
+  .meta { font: 10px var(--mono); color: var(--faint); margin-top: 4px; }
+  footer { flex: none; border-top: 1px solid var(--line); background: var(--panel); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .modes { display: flex; gap: 6px; align-items: center; }
+  .modes button { background: transparent; color: var(--faint); border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font: 600 11px system-ui; cursor: pointer; }
+  .modes button.active { color: var(--bg); background: var(--gold); border-color: var(--gold); }
+  .modes .hint { font: 11px var(--mono); color: var(--faint); margin-left: auto; text-align: right; }
+  .row { display: flex; gap: 8px; align-items: flex-end; }
+  textarea { flex: 1 1 auto; min-height: 44px; max-height: 160px; resize: vertical; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; font: 13px system-ui; }
+  textarea:focus { outline: none; border-color: var(--gold); }
+  #send { background: var(--gold); color: var(--bg); border: 0; border-radius: 10px; padding: 0 16px; height: 44px; font: 600 13px system-ui; cursor: pointer; }
+  #send:disabled { opacity: .45; cursor: default; }
+  #clear { background: transparent; color: var(--faint); border: 0; font: 11px var(--mono); cursor: pointer; padding: 0; }
+</style>
+</head>
+<body>
+<header>
+  <span id="dot" class="dot"></span>
+  <h1 id="title">desk</h1>
+  <div class="sub" id="sub">connecting…</div>
+</header>
+<div id="log"></div>
+<footer>
+  <div class="modes">
+    <button id="mode-chat" class="active" type="button">Chat</button>
+    <button id="mode-world" type="button">World</button>
+    <span class="hint" id="hint">answers, and remembers</span>
+  </div>
+  <div class="row">
+    <textarea id="task" placeholder="Say something to the resident… (Enter sends, Shift+Enter for a new line)"></textarea>
+    <button id="send" type="button">Send</button>
+  </div>
+  <button id="clear" type="button">clear this window's transcript</button>
+</footer>
+<script>
+(function () {
+  "use strict";
+  var name = (new URLSearchParams(location.search).get("name") || "coder").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "coder";
+  var KEY = "concierge.desk." + name;
+  var POLL_MS = 1500, MAX_LINES = 200;
+  var mode = "chat", csrf = "", awaiting = null, waitEl = null, poll = null, lastModel = "";
+
+  var $ = function (id) { return document.getElementById(id); };
+  var log = $("log"), sendBtn = $("send"), task = $("task");
+  document.title = "Desk · " + name;
+  $("title").textContent = name + " · desk";
+
+  // ── transcript: kept in this window (localStorage) so closing and reopening keeps the thread ──
+  var lines = [];
+  try { lines = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch (e) { lines = []; }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(lines.slice(-MAX_LINES))); } catch (e) {} }
+  function setAwaiting(id) { awaiting = id; try { if (id) localStorage.setItem(KEY + ".awaiting", String(id)); else localStorage.removeItem(KEY + ".awaiting"); } catch (e) {} }
+  function bubble(kind, text, meta) {
+    var el = document.createElement("div");
+    el.className = "msg " + kind;
+    el.textContent = text;
+    if (meta) { var m = document.createElement("div"); m.className = "meta"; m.textContent = meta; el.appendChild(m); }
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+    return el;
+  }
+  function add(kind, text, meta) { lines.push({ k: kind, t: text, m: meta || "", at: Date.now() }); save(); return bubble(kind, text, meta); }
+  lines.forEach(function (l) { bubble(l.k, l.t, l.m); });
+
+  // ── modes ──
+  function setMode(next) {
+    mode = next;
+    $("mode-chat").classList.toggle("active", next === "chat");
+    $("mode-world").classList.toggle("active", next === "world");
+    $("hint").textContent = next === "world"
+      ? "moves a droid on the land — keep the Homestead tab open to watch"
+      : "answers, and remembers";
+    task.placeholder = next === "world"
+      ? "Tell the resident where to go… e.g. \"Walk the builder across the field to the east edge.\""
+      : "Say something to the resident… (Enter sends, Shift+Enter for a new line)";
+  }
+  $("mode-chat").addEventListener("click", function () { setMode("chat"); });
+  $("mode-world").addEventListener("click", function () { setMode("world"); });
+
+  // ── node plumbing: the CSRF token comes from /api/meta, like the main app ──
+  function getJson(url) {
+    return fetch(url).then(function (r) { return r.json().then(function (d) { if (!r.ok || d.error) throw new Error(d.error || r.statusText); return d; }); });
+  }
+  function postJson(url, payload) {
+    return fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(payload) })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok || d.error) throw new Error(d.error || r.statusText); return d; }); });
+  }
+
+  // ── status line + answer polling, one route ──
+  function describeAction(a) {
+    if (!a) return "";
+    var where = (a.gx !== undefined) ? "to tile (" + a.gx + ", " + a.gy + ")" : "one step (" + (a.dx || 0) + ", " + (a.dy || 0) + ")";
+    return "→ " + (a.role || "droid") + " walks " + where + (a.say ? "\n“" + a.say + "”" : "");
+  }
+  function tick() {
+    getJson("/api/homestead/desk?name=" + encodeURIComponent(name)).then(function (d) {
+      var st = d.status || {}, llm = (st.capabilities && st.capabilities.local_llm) || {};
+      var online = !!st.online, busy = online && (st.state === "working" || d.pending);
+      $("dot").className = "dot" + (busy ? " busy" : online ? " on" : "");
+      var model = (d.result && d.result.model) || lastModel;
+      if (model) lastModel = model;
+      $("sub").textContent = (online ? (busy ? "thinking" : "idle") : "offline") +
+        (model ? " · " + model : "") +
+        " · " + (llm.reachable ? "model reachable" : "model unreachable");
+      if (awaiting && d.result && String(d.result.id) === String(awaiting)) {
+        var r = d.result;
+        setAwaiting(null);
+        if (waitEl) { waitEl.remove(); waitEl = null; }
+        if (r.ok) {
+          add("them", r.output || "(no answer)", (r.model ? r.model + " · " : "") + (r.resumed ? "remembers the thread" : "fresh start"));
+          if (r.mode === "world") add(r.action ? "act" : "err", r.action ? describeAction(r.action) : "no readable move in that answer — see above");
+        } else {
+          add("err", r.output || "the resident reported a failure");
+        }
+        sendBtn.disabled = false;
+        task.focus();
+      }
+    }).catch(function () {
+      $("dot").className = "dot"; $("sub").textContent = "node unreachable";
+    });
+  }
+
+  // ── send ──
+  function send() {
+    var text = task.value.trim();
+    if (!text || awaiting) return;
+    sendBtn.disabled = true;
+    add("me", text, mode === "world" ? "world" : "");
+    task.value = "";
+    postJson("/api/homestead/desk", { name: name, task: text, mode: mode }).then(function (d) {
+      setAwaiting(d.id);
+      waitEl = bubble("wait", mode === "world" ? "reading the land, asking " + (lastModel || "the model") + "…" : "thinking…");
+      tick();
+    }).catch(function (e) {
+      add("err", "could not hand the task over: " + e.message);
+      sendBtn.disabled = false;
+    });
+  }
+  sendBtn.addEventListener("click", send);
+  task.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+  $("clear").addEventListener("click", function () { lines = []; save(); log.replaceChildren(); });
+
+  // ── boot: resume a task that was in flight when this window was last closed ──
+  try { var pendingId = localStorage.getItem(KEY + ".awaiting"); if (pendingId) { awaiting = pendingId; waitEl = bubble("wait", "waiting for the answer to the last task…"); sendBtn.disabled = true; } } catch (e) {}
+  getJson("/api/meta").then(function (meta) { csrf = meta.csrf_token || ""; })
+    .catch(function () { add("err", "could not reach the node for a session token — is the Concierge running?"); })
+    .then(function () { tick(); poll = setInterval(tick, POLL_MS); task.focus(); });
+})();
+</script>
+</body>
+</html>

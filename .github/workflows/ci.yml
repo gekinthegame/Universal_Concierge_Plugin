@@ -27,6 +27,8 @@ jobs:
           test "$(du -sk crates/mcp/src/engines | cut -f1)" -le 25600
           test "$(du -sk crates/gui/src/engines | cut -f1)" -le 25600
           cargo metadata --locked --no-deps --format-version 1 >/dev/null
+      - name: Install OpenBLAS for the Linux vector index
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -42,4 +44,5 @@ jobs:
           node --check crates/gui/src/app.js
           node --check crates/gui/src/wallet.js
           node --check crates/gui/src/studio.js
+          node --check crates/gui/src/office_tab.js
       - run: git diff --check

@@ -352,10 +352,18 @@ where
     B: CoreBinding,
 {
     let mut sessions: HashMap<String, SessionState> = HashMap::new();
+    let mut recorded = RecordedDays::default();
 
     for (line_no, env) in items {
         report.events += 1;
-        if let Err(reason) = handle(&env, binding, base_dir, &mut sessions, &mut report) {
+        if let Err(reason) = handle(
+            &env,
+            binding,
+            base_dir,
+            &mut sessions,
+            &mut recorded,
+            &mut report,
+        ) {
             report.skipped.push(SkippedLine { line_no, reason });
         }
     }
@@ -372,6 +380,53 @@ where
     report
 }
 
+/// What this run has learned about events recorded by earlier runs.
+///
+/// A session file is read again from the start whenever it has grown, so nearly
+/// every event of a long one is an old one, and each `day_contains` resolves the
+/// day and opens its index anew. After a few old events of one day, that day's keys
+/// are fetched together. Only a hit is taken from them: an event that is not there is
+/// asked for as before, so nothing can be recorded twice or left out by it.
+#[derive(Default)]
+struct RecordedDays {
+    days: HashMap<String, RecordedDay>,
+}
+
+#[derive(Default)]
+struct RecordedDay {
+    old_events: usize,
+    keys: HashSet<String>,
+}
+
+impl RecordedDays {
+    /// Fetching a whole day costs more than a few lookups: a run with little to
+    /// re-read (a hook, a tail of a file) never does.
+    const FETCH_AFTER: usize = 32;
+
+    fn contains<B: CoreBinding>(
+        &mut self,
+        binding: &B,
+        date: &str,
+        key: &str,
+    ) -> Result<bool, String> {
+        if let Some(day) = self.days.get(date) {
+            if day.keys.contains(key) {
+                return Ok(true);
+            }
+        }
+        if !binding.day_contains(date, key).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        let day = self.days.entry(date.to_string()).or_default();
+        day.old_events += 1;
+        if day.old_events == Self::FETCH_AFTER {
+            // Without them the run is only slower.
+            day.keys = binding.day_event_keys(date).unwrap_or_default();
+        }
+        Ok(true)
+    }
+}
+
 /// Map one envelope onto memory operations. Returns `Err(reason)` so the caller
 /// records a line-numbered skip; the stream continues either way.
 fn handle<B: CoreBinding>(
@@ -379,6 +434,7 @@ fn handle<B: CoreBinding>(
     binding: &B,
     base_dir: &Path,
     sessions: &mut HashMap<String, SessionState>,
+    recorded: &mut RecordedDays,
     report: &mut IngestReport,
 ) -> Result<(), String> {
     let sid = session_key(env);
@@ -394,10 +450,7 @@ fn handle<B: CoreBinding>(
     }
     // Cross-run idempotency: an event already in its day's HAMT is a no-op, so a
     // re-ingest of a growing session file doesn't reprocess prior events.
-    if binding
-        .day_contains(&date, &ekey)
-        .map_err(|e| e.to_string())?
-    {
+    if recorded.contains(binding, &date, &ekey)? {
         return Ok(());
     }
 
@@ -746,6 +799,9 @@ mod tests {
         blob_cids: RefCell<StdHashMap<Vec<u8>, Cid>>,
         names: RefCell<StdHashMap<String, Cid>>,
         counter: AtomicUsize,
+        /// Event keys an earlier run recorded, and how often they were asked for singly.
+        old_events: HashSet<String>,
+        lookups: AtomicUsize,
     }
 
     impl MockBinding {
@@ -826,9 +882,14 @@ mod tests {
             Ok(cid)
         }
 
-        fn day_contains(&self, _date: &str, _event_key: &str) -> concierge_core::Result<bool> {
-            // The mock has no HAMT; in-run dedup (`seen_events`) covers its tests.
-            Ok(false)
+        fn day_contains(&self, _date: &str, event_key: &str) -> concierge_core::Result<bool> {
+            // The mock has no HAMT; in-run dedup (`seen_events`) covers most of its tests.
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(self.old_events.contains(event_key))
+        }
+
+        fn day_event_keys(&self, _date: &str) -> concierge_core::Result<HashSet<String>> {
+            Ok(self.old_events.clone())
         }
 
         fn roll_up_calendar(&self) -> concierge_core::Result<()> {
@@ -938,6 +999,37 @@ mod tests {
             "no duplicate nodes should be written"
         );
         assert!(second.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_grown_file_looks_up_few_old_events_and_keeps_every_new_one() {
+        let line = |i: usize| {
+            format!(
+                r#"{{"host_id":"h","session_id":"s","ts":"2026-01-02T10:00:00Z","type":"user_prompt","text":"prompt {i}"}}"#
+            )
+        };
+        let keys = |range: std::ops::Range<usize>| -> HashSet<String> {
+            range
+                .map(|i| event_key(&parse_line(&line(i)).expect("line")))
+                .collect()
+        };
+        // 500 old events, and new ones before, among and after them.
+        let mut old_events = keys(1..501);
+        old_events.remove(&event_key(&parse_line(&line(250)).expect("line")));
+        assert_eq!(old_events.len(), 499);
+        let binding = MockBinding {
+            old_events,
+            ..MockBinding::default()
+        };
+        let stream = (0..510).map(line).collect::<Vec<_>>().join("\n");
+        let report = ingest(stream.as_bytes(), &binding, Path::new("."));
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(report.nodes_written, 11);
+        // The first old events, then only the new ones.
+        assert_eq!(
+            binding.lookups.load(Ordering::SeqCst),
+            RecordedDays::FETCH_AFTER + 11
+        );
     }
 
     #[test]

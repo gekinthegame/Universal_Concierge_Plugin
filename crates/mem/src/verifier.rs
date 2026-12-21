@@ -428,14 +428,14 @@ fn build_macos_sandbox_profile(workspace: &Path, allow_network: bool) -> String 
         " (subpath \"{}\")",
         sbpl_string(&workspace.to_string_lossy())
     );
-    if let Ok(canonical) = workspace.canonicalize() {
-        if canonical != workspace {
-            let _ = write!(
-                write_filters,
-                " (subpath \"{}\")",
-                sbpl_string(&canonical.to_string_lossy())
-            );
-        }
+    if let Ok(canonical) = workspace.canonicalize()
+        && canonical != workspace
+    {
+        let _ = write!(
+            write_filters,
+            " (subpath \"{}\")",
+            sbpl_string(&canonical.to_string_lossy())
+        );
     }
     let network_rule = if allow_network {
         ""

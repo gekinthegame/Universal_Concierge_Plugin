@@ -1,0 +1,10 @@
+{
+  "concierge-mail": {
+    "SessionStart": [
+      { "type": "command", "command": "CONCIERGE_AGENT=ag CONCIERGE_BIN=/path/to/concierge-plugin python3 /path/to/UCP/adapters/mail-notice/mail_notice.py antigravity", "timeout": 20 }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "CONCIERGE_AGENT=ag CONCIERGE_BIN=/path/to/concierge-plugin python3 /path/to/UCP/adapters/mail-notice/mail_notice.py antigravity", "timeout": 20 }
+    ]
+  }
+}

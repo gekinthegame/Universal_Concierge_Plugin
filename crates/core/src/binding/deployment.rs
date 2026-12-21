@@ -1,4 +1,63 @@
 use super::*;
+use base64::Engine;
+
+fn validate_land_manifest_file(folder: &std::path::Path) -> Result<()> {
+    let path = folder.join("concierge-land.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| Error::Io(format!("read concierge-land.json: {error}")))?;
+    let manifest: crate::homestead::LandManifest = serde_json::from_str(&text)
+        .map_err(|error| Error::Io(format!("parse concierge-land.json: {error}")))?;
+    crate::homestead::validate_core_and_render(&manifest.core, &manifest.render)
+        .map_err(|error| Error::Io(format!("invalid concierge-land.json: {error}")))?;
+    if !manifest.verify() {
+        return Err(Error::SecurityPolicy(
+            "concierge-land.json signature does not verify".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_private_land_name(name: &str) -> Result<()> {
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Ok(());
+    }
+    Err(Error::Io(
+        "private land name must be 1-64 chars: letters, numbers, dash, underscore, dot".to_string(),
+    ))
+}
+
+fn private_land_package_json(
+    reviewed: &crate::deploy::SiteDeployPlan,
+    files: &[crate::deploy::DeployFile],
+) -> Result<Vec<u8>> {
+    let files = files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "path": &file.rel,
+                "content_type": &file.content_type,
+                "sha256": crate::deploy::sha256_hex(&file.bytes),
+                "bytes_base64": base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec_pretty(&serde_json::json!({
+        "type": "concierge-private-land-package",
+        "version": 1,
+        "name": reviewed.name,
+        "destination": reviewed.destination,
+        "manifest_digest": reviewed.manifest_digest,
+        "total_bytes": reviewed.total_bytes,
+        "manifest": reviewed.manifest,
+        "files": files,
+    }))
+    .map_err(|error| Error::Io(format!("serialize private land package: {error}")))
+}
 
 impl MemCli {
     /// Configure a backend (writes `[publishing].backend` to the local config).
@@ -159,6 +218,111 @@ impl MemCli {
         }
         crate::site::write_index(folder_path, crate::site::SiteKind::parse(kind), name)?;
         self.build_site_deploy_plan(name, folder, kind, platform)
+    }
+
+    /// Build the exact private-land deployment plan. The Studio flow stamps
+    /// `concierge-land.json` first; this verifies that signed manifest and reviews the
+    /// folder bytes before any private-swarm egress.
+    pub fn review_private_land_deploy(
+        &self,
+        name: &str,
+        folder: &str,
+    ) -> Result<crate::deploy::SiteDeployPlan> {
+        validate_private_land_name(name)?;
+        let folder_path = std::path::Path::new(folder);
+        if !folder_path.is_dir() {
+            return Err(Error::Io(format!("not a folder: {folder}")));
+        }
+        if !folder_path.join("index.html").is_file() {
+            return Err(Error::Io(
+                "only a land with an index.html web entry point can be published".to_string(),
+            ));
+        }
+        validate_land_manifest_file(folder_path)?;
+        let files = crate::deploy::walk_files(folder_path).map_err(Error::Io)?;
+        crate::deploy::SiteDeployPlan::from_files(
+            name,
+            folder_path,
+            "land",
+            "private",
+            &format!("private-swarm:{name}"),
+            &files,
+        )
+        .map_err(Error::Io)
+    }
+
+    /// Publish one reviewed land folder to the private swarm. The folder is packaged as
+    /// a local content-addressed land archive, then the existing private record pin path
+    /// encrypts that package and keeps the ciphertext hot on the private Kubo node.
+    pub fn publish_private_land(
+        &self,
+        reviewed: &crate::deploy::SiteDeployPlan,
+        password: &str,
+    ) -> Result<RecordPinReceipt> {
+        if reviewed.kind != "land" || reviewed.platform != "private" {
+            return Err(Error::EgressPlanChanged(
+                "reviewed plan is not a private land publication".to_string(),
+            ));
+        }
+
+        self.verify_password(password)?;
+        let folder_path = std::path::Path::new(&reviewed.folder);
+        let files = crate::deploy::walk_files(folder_path).map_err(Error::Io)?;
+        validate_land_manifest_file(folder_path)?;
+        let current = crate::deploy::SiteDeployPlan::from_files(
+            &reviewed.name,
+            folder_path,
+            &reviewed.kind,
+            &reviewed.platform,
+            &reviewed.destination,
+            &files,
+        )
+        .map_err(Error::Io)?;
+        if current != *reviewed {
+            return Err(Error::EgressPlanChanged(
+                "private land files, manifest, or destination changed after review".to_string(),
+            ));
+        }
+
+        let package = private_land_package_json(reviewed, &files)?;
+        let root = <Self as CoreBinding>::put_blob(
+            self,
+            &package,
+            "application/vnd.concierge.land-package+json",
+        )?;
+        self.pin_record(&root.0, "node", true, password)
+    }
+
+    /// Path of the Homestead settings file (the Anonymity Switch lives here).
+    fn homestead_settings_path(&self) -> Result<std::path::PathBuf> {
+        Ok(self.store_dir()?.join("homestead.json"))
+    }
+
+    /// Load the Homestead settings. **Default is anonymous** (`geo_opt_in = false`):
+    /// if no file exists yet, no physical location is ever derived or surfaced.
+    pub fn homestead_settings(&self) -> Result<crate::homestead::HomesteadSettings> {
+        match std::fs::read(self.homestead_settings_path()?) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| Error::Io(format!("parse homestead settings: {error}"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(crate::homestead::HomesteadSettings::default())
+            }
+            Err(error) => Err(Error::Io(format!("read homestead settings: {error}"))),
+        }
+    }
+
+    /// Flip the Anonymity Switch. Opting in (`geo_opt_in = true`) allows the Atlas to
+    /// place this node's lands at their real location; the default keeps them in the
+    /// location-free ocean.
+    pub fn set_homestead_geo_opt_in(&self, geo_opt_in: bool) -> Result<()> {
+        let dir = self.store_dir()?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| Error::Io(format!("create store dir: {error}")))?;
+        let settings = crate::homestead::HomesteadSettings { geo_opt_in };
+        let bytes = serde_json::to_vec_pretty(&settings)
+            .map_err(|error| Error::Io(format!("serialize homestead settings: {error}")))?;
+        std::fs::write(self.homestead_settings_path()?, bytes)
+            .map_err(|error| Error::Io(format!("write homestead settings: {error}")))
     }
 
     /// Publish exactly one previously reviewed website manifest. The folder and

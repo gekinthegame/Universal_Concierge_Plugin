@@ -42,6 +42,8 @@ ENV/
 .env
 .env.local
 .env.*.local
+.dev.vars
+.dev.vars.*
 *.secret
 *.key
 !/crates/crypto/tests/fixtures/*.key
@@ -64,3 +66,64 @@ events.jsonl
 
 3mail-main/
 Planet-main/
+
+# --- Local scratch, unrelated projects, and unreferenced assets ---
+/.wrangler/
+/art_backup/
+/*-commerce-worker/
+/*_STRIPE_PRINTIFY_*.md
+/iso-harness/
+/isocity-master/
+/isomer-master/
+/Isometric-World-Generator-main/
+/land-templates/
+/plans/
+/scripts/
+/tyconia-main/
+/builder_3d_conversion_demo.html
+/clean-up_plan.md
+/seed-assets.sh
+
+# Local working design docs/prompts kept out of product repo
+/AGENT_COORDINATION_PROPOSAL.md
+/AI_PARTNER_NODE_PLAN.md
+/AI_WELCOME.md
+/ART_HD_REMASTER_PLAN.md
+/ART_M1_TILE_PRODUCTION.md
+/ART_M1_TILE_PROMPTS.md
+/ASSET_SPRITE_SHEET_SPEC.md
+/ASSET_SYSTEM_PLAN.md
+/Assetlibrary.md
+/CHARACTER_CREATOR_PROMPT.md
+/CONCIERGE_DOMAIN_AUTOMATION_PLAN.md
+/DESK_MODEL_PLAN.md
+/HOMESTEAD_IN_GAME_WORKSHOP_PLAN.md
+/HOMESTEAD_OFFICE_PLAN.md
+/HOMESTEAD_TILE_DESIGN_SYSTEM.md
+/HOMESTEAD_TILE_TEMPLATES.md
+/HOMESTEAD_WEB_PORTAL_PLAN.md
+/INTERIOR_MODE_PLAN.md
+/ISO_ASSET_CONVENTION.md
+/RESIDENT_AGENT_WIRING_PLAN.md
+
+# Vendored turbovec: track only the Rust crate + top-level LICENSE/README
+/turbovec-main/*
+!/turbovec-main/LICENSE
+!/turbovec-main/README.md
+!/turbovec-main/turbovec/
+/turbovec-main/turbovec/target/
+
+# Unreferenced GUI/raw assets (only compile-time embedded assets are tracked)
+/assets/
+/crates/gui/office_check/
+/crates/gui/src/tiles.zip
+/crates/gui/src/office.html.before-desktop-pink
+/crates/gui/src/tiles/arctic/
+/crates/gui/src/tiles/desert/
+/crates/gui/src/tiles/mars/
+
+# Local compiled macOS Accessibility helper bundles & trial reports
+/adapters/mail-wake/clapp-ax/*.app/
+/adapters/mail-wake/clapp-ax/trial-*.txt
+/adapters/mail-wake/clapp-ax/report-*.txt
+/adapters/mail-wake/clapp-ax/box-*.txt

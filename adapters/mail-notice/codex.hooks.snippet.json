@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "CONCIERGE_AGENT=codex CONCIERGE_BIN=/path/to/concierge-plugin python3 /path/to/UCP/adapters/mail-notice/mail_notice.py codex", "timeout": 20 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "CONCIERGE_AGENT=codex CONCIERGE_BIN=/path/to/concierge-plugin python3 /path/to/UCP/adapters/mail-notice/mail_notice.py codex", "timeout": 20 }] }
+    ]
+  }
+}

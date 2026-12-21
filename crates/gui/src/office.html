@@ -1,0 +1,1304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Homestead Office</title>
+<!--
+  Homestead Office (HOMESTEAD_OFFICE_PLAN.md): one project coordination room shown as an
+  isometric workspace. Each agent label is a character in its own corner cubicle, with the
+  owner at the command centre in the middle; each new message is a panel in the comic strip
+  across the bottom of the window, with its sender's portrait. Inside the Concierge window
+  the owner can also speak in the room and mark their inbox read (the two POST routes, with
+  the window's write token); opened on its own, the page only reads:
+    GET /api/coord/rooms                         → the coord/<project> rooms
+    GET /api/coord/room?room=…&after=<clock>&at=<cid>  → verified messages after that position;
+         `at` is the message the page holds at that clock, so a room started again is noticed;
+         `unread` counts what each agent has not marked read
+    GET /api/coord/owner/inbox?room=…            → what waits for the owner in that room
+    POST /api/coord/owner/send  {room, to, type, body, reply_to?, draft}  → the owner speaks; the same
+         `draft` sent again posts nothing new, so an uncertain send can be tried again
+    POST /api/coord/owner/read  {room, cid}      → the owner has read up to that message
+    GET  /api/coord/owner/key, POST …/key/create|unlock|lock  → the owner's signing key
+  The floor, walls, furniture and the artist and boss characters are AG's office pack. Until a
+  file has loaded, the room is drawn by code in the same colours.
+  Message text is untrusted: it is only ever placed with textContent.
+-->
+<style>
+  :root {
+    --bg: #0b1016; --panel: #121a23; --line: #22303d; --ink: #e6eef5; --faint: #8497a8;
+    --cyan: #43dcff; --amber: #f0c767; --red: #ff7a6b; --bubble: #f4f8fb; --bubble-ink: #14202b; --frame: #0d151d;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  /* The room keeps a workable height; a very short or zoomed window scrolls instead. */
+  body { display: grid; grid-template-rows: auto minmax(650px, 1fr); overflow-y: auto; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 10px 16px;
+    border-bottom: 1px solid var(--line); background: var(--panel); }
+  h1 { margin: 0; font-size: 16px; letter-spacing: .02em; }
+  header label { color: var(--faint); }
+  select { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 8px; font: inherit; }
+  #status { color: var(--faint); margin-left: auto; }
+  #status.bad { color: var(--amber); }
+  /* The boss board: a scoreboard of what waits for the owner's decision. Its plate is a button
+     in the title row; its list opens over the room, so nothing is taken from the conversation. */
+  #boss { display: grid; grid-template-columns: repeat(4, 72px); gap: 0 5px; align-content: start; width: 320px; height: 56px; padding: 3px 8px 6px;
+    border: 0; background-color: #10171f; background-size: 100% 100%; image-rendering: pixelated; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+  #boss[hidden], #boss-drawer[hidden] { display: none; }
+  #boss:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  #boss .title { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; height: 18px; font-size: 10px; font-weight: 700;
+    letter-spacing: .08em; text-transform: uppercase; color: var(--amber); }
+  #boss .title img { width: 14px; height: 14px; }
+  #boss .cell { display: flex; flex-direction: column; align-items: center; gap: 2px; height: 29px; padding: 3px 2px 0; overflow: hidden; white-space: nowrap;
+    font-size: 8px; line-height: 1; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); }
+  #boss .cell b { font: 700 13px/1 var(--mono); color: var(--ink); }
+  #boss-drawer { position: absolute; top: 8px; left: 8px; z-index: 2; display: flex; flex-direction: column; width: 440px; max-width: calc(100% - 16px);
+    max-height: calc(100% - 16px); border: 2px solid var(--amber); border-radius: 4px; background: var(--panel); box-shadow: 4px 4px 0 var(--frame); }
+  #boss-drawer h2 { flex: none; display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 12px; font-size: 13px; color: var(--amber);
+    text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid var(--line); }
+  #boss-drawer h2 span { flex: 1; }
+  #boss-drawer button { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit;
+    font-size: 12px; cursor: pointer; white-space: nowrap; }
+  #boss-drawer button:hover, #boss-drawer button:focus-visible { border-color: var(--cyan); }
+  #boss-drawer .scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  #boss-list { margin: 0; padding: 6px 8px; list-style: none; }
+  #boss-list li { margin: 0 0 6px; padding: 6px 10px 8px 14px; background-color: #121a23; background-size: 100% 100%; image-rendering: pixelated; overflow-wrap: anywhere; }
+  #boss-list .pill { display: inline-block; min-width: 64px; height: 18px; margin-right: 6px; padding: 0 8px; background-size: 100% 100%; image-rendering: pixelated;
+    font: 700 10px/18px var(--mono); text-align: center; text-transform: uppercase; letter-spacing: .06em; color: #f0c767; }
+  #boss-list .blocking .pill { color: #ff7a6b; }
+  #boss-list .answered .pill { color: #3ee0c0; }
+  #boss-list li.more { padding: 4px 10px; background: none; font-size: 12px; color: var(--faint); }
+  #boss-list .acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  #boss-note { margin: 0; padding: 6px 12px 10px; font-size: 12px; color: var(--faint); }
+  .meta .badge { width: 16px; height: 16px; vertical-align: -3px; image-rendering: pixelated; }
+  /* The clock keeper's strip: one meter a project, under the title row. */
+  #progress { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+  #progress[hidden] { display: none; }
+  #progress .keeper { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--faint); }
+  #progress .keeper b { display: block; color: var(--amber); letter-spacing: .06em; text-transform: uppercase; }
+  #progress .keeper img { image-rendering: pixelated; }
+  #progress-list { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 0; padding: 0; list-style: none; }
+  #progress-list > li { width: 320px; max-width: 100%; min-height: 56px; padding: 6px 12px 8px; background-size: 100% 100%;
+    image-rendering: pixelated; font-size: 12px; }
+  #progress-list .top { display: flex; gap: 8px; justify-content: space-between; }
+  #progress-list .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink); font-weight: 600; }
+  #progress-list .pct { flex: none; color: #3ee0c0; font-family: var(--mono); }
+  #progress-list > li.paused .pct { color: var(--amber); }
+  #progress-list .row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+  #progress-list .track { position: relative; flex: none; width: 200px; height: 16px; overflow: hidden; }
+  #progress-list .fill { position: absolute; top: 0; left: 0; height: 16px; background-size: 200px 16px; }
+  #progress-list .pips { display: flex; flex-wrap: wrap; gap: 2px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+  #progress-list .pips li { display: block; width: 12px; height: 12px; }
+  /* Read out by assistive technology, not drawn: each step's name and state beside its pip. */
+  .unseen { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap; border: 0; }
+  #progress-list .pips img { width: 12px; height: 12px; }
+  #progress-note { font-size: 12px; color: var(--faint); } #progress-note.bad { color: var(--amber); }
+  /* The room has the whole width; the conversation is a deck across the bottom. */
+  main { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(300px, 1fr) minmax(350px, 32%); min-height: 0; }
+  #stage { position: relative; min-height: 0; overflow: hidden; }
+  #floor { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+  /* The deck: a heading row, then the owner's inbox beside the conversation, then the owner's
+     message box in one row. The conversation always keeps a readable height (see the middle
+     row); when the rest leaves less than that, the deck itself scrolls instead of squeezing it away. */
+  aside { display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr);
+    grid-template-rows: auto minmax(200px, 1fr) auto; grid-template-areas: "head head" "needs log" "say say";
+    min-height: 0; overflow-y: auto; border-top: 2px solid var(--cyan); background: var(--panel); }
+  aside .head { grid-area: head; display: flex; flex-wrap: wrap; align-items: baseline; border-bottom: 1px solid var(--line); }
+  #needs { grid-area: needs; display: flex; flex-direction: column; min-height: 0; border-right: 2px solid var(--amber); }
+  #needs[hidden] { display: none; }
+  #needs h2 { flex: none; display: flex; align-items: center; gap: 8px; color: var(--amber); }
+  #needs h2 span { flex: 1; }
+  #needs .scroll { flex: 1 1 auto; min-height: 72px; overflow-y: auto; }
+  #needs ul { margin: 0; padding: 0 14px 4px; list-style: none; }
+  #needs li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  #needs .note { margin: 0; padding: 4px 14px 8px; font-size: 12px; color: var(--faint); }
+  aside button { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+    color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; }
+  aside button:hover, aside button:focus-visible { border-color: var(--cyan); }
+  #needs .acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  aside button { white-space: nowrap; }
+  #mail { flex: 1; margin: 0; padding: 8px 14px; font-size: 13px; color: var(--faint); }
+  #mail b { color: var(--amber); font-weight: 600; }
+  aside h2 { margin: 0; padding: 10px 14px; font-size: 13px; color: var(--faint);
+    text-transform: uppercase; letter-spacing: .08em; }
+  #needs h2 { border-bottom: 1px solid var(--line); }
+  /* The conversation is a comic strip: one wide panel a message, the speaker's portrait on its own
+     coloured backdrop and the words in a speech balloon beside it. A panel is as tall as its words. */
+  #log { grid-area: log; min-height: 0; margin: 0; padding: 10px 12px 16px; list-style: none; overflow-y: auto; }
+  #needs[hidden] ~ #log { grid-column: 1 / -1; }
+  #log li { display: flex; align-items: flex-start; gap: 12px; margin: 0 0 10px; padding: 8px 10px 8px 4px;
+    border: 2px solid var(--frame); border-radius: 4px; background-color: #2a3a48; background-size: cover; background-position: center;
+    overflow-wrap: anywhere; }
+  #log li.owner { border-color: var(--amber); }
+  #log li.mine { border-color: var(--cyan); }
+  #log li.forged { border-color: var(--red); }
+  #log li.speaking, #log li.mark { outline: 3px solid var(--cyan); outline-offset: 1px; }
+  #log .bust { flex: none; align-self: flex-end; position: sticky; bottom: -8px; width: 88px; height: 88px;
+    margin-bottom: -8px; image-rendering: pixelated; }
+  .balloon { position: relative; flex: 1; min-width: 0; padding: 6px 10px 8px; border: 2px solid var(--frame);
+    border-radius: 10px; background: var(--bubble); color: var(--bubble-ink); box-shadow: 3px 3px 0 var(--frame); }
+  .balloon::before { content: ""; position: absolute; left: -11px; top: 26px; border: 9px solid transparent;
+    border-right-color: var(--frame); border-left: 0; }
+  .balloon::after { content: ""; position: absolute; left: -7px; top: 28px; border: 7px solid transparent;
+    border-right-color: var(--bubble); border-left: 0; }
+  .meta { font: 12px/1.4 var(--mono); color: var(--faint); }
+  .meta b { color: var(--cyan); font-weight: 600; }
+  .balloon .meta { margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid #c9d6e0; color: #33566b; }
+  .balloon .meta b { color: #0b5f79; }
+  #log .balloon .flag { color: #b3261e; }
+  #log .text { white-space: pre-wrap; }
+  #empty { padding: 14px; color: var(--faint); }
+  #needs li.forged { border-left: 3px solid var(--red); padding-left: 8px; }
+  .forged .flag, #forged { color: var(--red); font-weight: 700; }
+  #forged { margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  #forged[hidden], #say[hidden], #say-reply[hidden] { display: none; }
+  /* The owner's message box, in one row: who it is to, the words, and Send; under it the rule
+     about approvals and the owner's key. */
+  #say { grid-area: say; display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(220px, 340px); align-items: start;
+    gap: 6px 12px; padding: 8px 14px 10px; border-top: 1px solid var(--line); }
+  #say-rule { grid-column: 1 / 3; } #say #key { grid-column: 3; }
+  #say .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  #say label { color: var(--faint); font-size: 12px; }
+  #say textarea { width: 100%; height: 44px; min-height: 44px; resize: vertical; padding: 6px 8px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: inherit; }
+  #say textarea:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+  #say-note { flex: 1; font-size: 12px; color: var(--faint); } #say-note.bad { color: var(--amber); }
+  #say-send { padding: 4px 14px; border-color: var(--cyan); }
+  #say-send:disabled { opacity: .5; cursor: default; }
+  #say-rule { margin: 0; font-size: 11px; color: var(--faint); }
+  #key { min-width: 0; }
+  #key-note { flex: 1 1 160px; font-size: 12px; color: var(--faint); }
+  #key-note.bad { color: var(--red); font-weight: 700; }
+  #key input { flex: 1 1 110px; min-width: 0; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--ink); font: inherit; font-size: 12px; }
+  #key [hidden] { display: none; }
+  /* A narrow window: the inbox sits above the conversation, and the message box is stacked. */
+  @media (max-width: 760px) { body { grid-template-rows: auto minmax(900px, 1fr); }
+    main { grid-template-rows: minmax(260px, 1fr) minmax(620px, 66%); }
+    aside { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(200px, 1fr) auto;
+      grid-template-areas: "head" "needs" "log" "say"; }
+    #needs { max-height: 180px; border-right: 0; border-bottom: 2px solid var(--amber); }
+    #say { grid-template-columns: minmax(0, 1fr); } #say-rule, #say #key { grid-column: 1; }
+    #log .bust { width: 64px; height: 64px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Homestead Office</h1>
+  <label for="room">Room</label>
+  <select id="room"></select>
+  <button id="boss" type="button" aria-expanded="false" aria-controls="boss-drawer" hidden>
+    <span class="title"><img id="boss-icon" alt="" width="14" height="14">Boss board</span>
+    <span class="cell"><b id="boss-blocking">0</b> blocking</span><span class="cell"><b id="boss-open">0</b> open</span>
+    <span class="cell"><b id="boss-oldest">–</b> oldest msg</span><span class="cell"><b id="boss-answered">0</b> answered</span>
+  </button>
+  <span id="status" role="status">Opening…</span>
+  <section id="progress" aria-label="Project progress, as measured by the clock keeper" hidden>
+    <div class="keeper"><img id="progress-icon" alt="" width="32" height="32"><span><b>Clock keeper</b><span id="progress-keeper"></span></span></div>
+    <ul id="progress-list"></ul>
+    <span id="progress-note"></span>
+  </section>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="floor" aria-label="The office: each agent in its cubicle, the owner at the command centre"></canvas>
+    <section id="boss-drawer" aria-labelledby="boss-title" hidden>
+      <h2><span id="boss-title">Boss board: what waits for you</span><button id="boss-close" type="button">Close</button></h2>
+      <div class="scroll" tabindex="0" role="group" aria-label="Messages that ask for your decision">
+        <ol id="boss-list"></ol>
+        <p id="boss-note">Counted from this room: every message an agent marked as needing you. One closes when you reply to it from this window or your phone; an answer you gave somewhere else is not seen here. Replying here is conversation, not approval of an install, a release build or a settings change.</p>
+      </div>
+    </section>
+  </div>
+  <aside>
+    <div class="head"><h2>Transcript</h2><p id="mail" hidden></p></div>
+    <section id="needs" aria-labelledby="needs-title" hidden>
+      <h2><span id="needs-title">Your inbox</span><button id="needs-clear" type="button" hidden>Mark all read</button></h2>
+      <p id="forged" role="alert" hidden></p>
+      <div class="scroll" tabindex="0" role="group" aria-label="Messages for you that you have not marked read">
+        <ul id="needs-list"></ul>
+        <p class="note" id="needs-note">Marking a message read answers and approves nothing.</p>
+      </div>
+    </section>
+    <ol id="log" role="log" aria-label="Every message in this room, in order"></ol>
+    <form id="say" aria-label="Speak in this room as the owner" hidden>
+      <div class="row">
+        <label for="say-to">To</label><select id="say-to"></select>
+        <span id="say-reply" hidden><span id="say-reply-to"></span> <button id="say-reply-drop" type="button">Not a reply</button></span>
+      </div>
+      <textarea id="say-text" maxlength="60000" aria-label="Your message" placeholder="Speak in this room as the owner"></textarea>
+      <div class="row"><span id="say-note" role="status"></span><button id="say-send" type="submit">Send</button></div>
+      <p id="say-rule">A message here is conversation, not approval: an agent still asks you in its own session before an install, a release build or a settings change.</p>
+      <div class="row" id="key">
+        <span id="key-note" role="status"></span>
+        <input id="key-pass" type="password" autocomplete="off" aria-label="Your owner passphrase" placeholder="Passphrase" hidden>
+        <input id="key-again" type="password" autocomplete="off" aria-label="The passphrase again" placeholder="Again" hidden>
+        <button id="key-act" type="button"></button>
+      </div>
+    </form>
+  </aside>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var TW = 80, TH = 40, COLS = 13, ROWS = 13, WALL = 70, PLATES = 14;    // Homestead's 2:1 grid
+  var CELL_W = 64, CELL_H = 80, SHEET_COLS = 12;            // character sheets: 12 frames × 5 rows
+  var ROW = { down: 0, up: 1, left: 2, right: 3, work: 4 };
+  var POLL_MS = 2000, FIND_EVERY = 5, REPLAY = 3, REPLAY_GAP_MS = 2500;
+  var NEED_CHARS = 160, AGO_MS = 30000, EVERYONE = "*", UNCONFIRMED = "unconfirmed";
+  var NOT_MINE = "not sent from this window", SIGNED = "signed", UNCHECKED = "unavailable", BY_PHONE = "telegram";
+  var STILL = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // Which character a label gets: a faceless figure in its own colour, and the boss for the owner.
+  // A label not listed here is a guest (purple); its floor ring still has a colour of its own.
+  var SHEETS = ["faceless/figure_claude.png", "faceless/figure_codex.png", "faceless/figure_clapp.png",
+    "faceless/figure_ag.png", "faceless/figure_chad.png", "droid_boss.png", "faceless/figure_guest.png"];
+  var CAST = { claude: 0, codex: 1, clapp: 2, ag: 3, chad: 4, owner: 5 }, GUEST_SHEET = 6;
+  // The colour of the ring an agent stands in: its figure's own. A guest's comes from its label.
+  var RING = { "chatgpt-desktop": 330, claude: 28, codex: 222, clapp: 352, ag: 166, chad: 214, owner: 44, ace: 46, chatgpt: 282 };
+  // A ring that is not the usual strong colour: Chad's is silver (AG's handoff 589).
+  var RING_STYLE = { chad: { s: 16, idle: 68, lit: 88 } };
+  // The comic strip: each speaker's portrait and the backdrop of its panels.
+  var COMIC = {
+    claude: ["comic/comic_claude.png", "cubicles/comic_wide_bg_claude.png"],
+    codex: ["comic/comic_codex.png", "cubicles/comic_wide_bg_codex.png"],
+    clapp: ["comic/comic_clapp.png", "cubicles/comic_wide_bg_clapp.png"],
+    ag: ["comic/comic_ag.png", "cubicles/comic_wide_bg_ag.png"],
+    chad: ["comic/comic_chad.png", "cubicles/comic_wide_bg_chad.png"],
+    owner: ["comic/comic_owner.png", "cubicles/comic_wide_bg_owner.png"],
+    guest: ["comic/comic_guest.png", "cubicles/comic_wide_bg_guest.png"]
+  };
+  // A message that needs the owner, or claims to be the owner without proof, is on the red backdrop.
+  var ALERT_BG = "cubicles/comic_wide_bg_alert.png", ART = "/office/art/";
+  // The clock keeper's progress: the board on the back wall and the pieces of the meters above the room.
+  var METER = {
+    icon: "progress/progress_clock_icon_32.png", card: "progress/progress_hud_card_bg.png", track: "progress/progress_bar_track.png",
+    done: "progress/progress_bar_fill_active.png", partial: "progress/progress_bar_fill_partial.png", paused: "progress/progress_bar_fill_paused.png"
+  };
+  // The boss board: the plate in the title row, the rows and pills of its list, the board on the
+  // left back wall, and the mark of a message that came from the owner's phone.
+  var BOSS_ART = { icon: "bossboard/bossboard_emblem_32.png", plate: "bossboard/bossboard_scoreboard_plate.png", phone: "bossboard/bossboard_telegram_badge_24.png",
+    rows: { blocking: "bossboard/bossboard_row_blocking_bg.png", open: "bossboard/bossboard_row_open_bg.png", answered: "bossboard/bossboard_row_answered_bg.png" },
+    pills: { blocking: "bossboard/bossboard_pill_blocking.png", open: "bossboard/bossboard_pill_open.png", answered: "bossboard/bossboard_pill_answered.png" } };
+  // The wall board takes the place of two panels of the left back wall, starting at this tile. Its screen
+  // is a slanted four-sided shape with four bays, given in the picture's own pixels (AG's handoff 143).
+  var BOSS_WALL_AT = 5, BOSS_SCREEN = { x: 46, y: 178, wide: 236, rise: 118, from: 22, to: 62 }, BLOCKED = "blocked", ANSWERED_SHOWN = 10;
+  var BAYS = [[0.045, "#ff7a6b"], [0.285, "#f0c767"], [0.525, "#43dcff"], [0.765, "#3ee0c0"]], BAY_WIDE = 0.19;
+  var PIPS = { done: "progress/progress_pip_done.png", partial: "progress/progress_pip_partial.png", todo: "progress/progress_pip_todo.png" };
+  // The board takes the place of two wall panels on the right back wall, starting at this tile.
+  // Its screen is a slanted four-sided shape, given in the picture's own pixels (AG's handoff 122).
+  var BOARD_AT = 5, BOARD_SCREEN = { x: 38, y: 60, wide: 236, drop: 118, tall: 100 }, PROGRESS_EVERY = 30;
+  // Where each character stands, as the tile it is on (AG's handoffs 182, 185 and 589). The first
+  // four are the corner cubicles, then Chad's bay on the right between Codex and AG, then the owner
+  // at the command centre; the rest are guests in the hallways between the cubicles, each with a
+  // plain desk one tile nearer the viewer.
+  var SEATS = [[1.8, 1.8], [10.4, 2.1], [2.1, 10.4], [10.9, 11], [10.55, 6.0], [6, 6], [1.95, 6.45], [6.05, 2.15], [8.2, 6.0], [6, 10], [4.5, 6.0], [6, 9.2]];
+  var OWNER = "owner", FIXED = { claude: 0, codex: 1, clapp: 2, ag: 3, chad: 4, owner: 5, ace: 6, chatgpt: 7 }, OWNER_SEAT = 5, GUESTS_FROM = 8;
+  // A cubicle: whose it is, the corner tile its floor starts at (4 × 4 unless `w` and `h` say otherwise), its glass partitions (`se`
+  // stands on a line of constant x, `sw` on a line of constant y, each one tile long from the
+  // point given), its posts, and its floor, and its furniture as [file, tile x, tile y, scale].
+  var ZONE = 4, CUBICLES = [
+    { who: "claude", floor: "cubicles/cubicle_floor_claude_80x40.png", at: [0, 0], se: [[4, 0], [4, 1]], sw: [[0, 4], [1, 4]], posts: [[4, 2], [2, 4]],
+      props: [["cubicles/cubicle_desk_claude_se.png", 0.9, 0.9, 0.44], ["cubicles/cubicle_rack_claude_sw.png", 2.5, 0.4, 0.36], ["cubicles/cubicle_chair_se.png", 2.3, 2.1, 0.3],
+        ["cubicles/cubicle_side_claude_sw.png", 0.35, 2.5, 0.34], ["cubicles/cubicle_storage_claude_se.png", 3.15, 0.55, 0.32]] },
+    { who: "codex", floor: "cubicles/cubicle_floor_codex_80x40.png", at: [9, 0], se: [[9, 0], [9, 1]], sw: [[11, 4], [12, 4]], posts: [[9, 2], [11, 4]],
+      props: [["cubicles/cubicle_desk_codex_sw.png", 9.9, 1.1, 0.42], ["cubicles/cubicle_rack_codex_sw.png", 11.4, 0.5, 0.35], ["cubicles/cubicle_chair_sw.png", 11, 2.4, 0.3],
+        ["cubicles/cubicle_side_codex_se.png", 11.75, 2.3, 0.34], ["cubicles/cubicle_storage_codex_se.png", 9.4, 0.35, 0.33]] },
+    { who: "clapp", floor: "cubicles/cubicle_floor_clapp_80x40.png", at: [0, 9], se: [[4, 11], [4, 12]], sw: [[0, 9], [1, 9]], posts: [[2, 9], [4, 11]],
+      props: [["cubicles/cubicle_desk_clapp_se.png", 1.1, 9.9, 0.42], ["cubicles/cubicle_rack_clapp_se.png", 0.5, 11.3, 0.35], ["cubicles/cubicle_chair_se.png", 2.4, 11, 0.3],
+        ["cubicles/cubicle_side_clapp_se.png", 2.35, 11.75, 0.34], ["cubicles/cubicle_storage_clapp_sw.png", 0.35, 9.4, 0.31]] },
+    { who: "ag", floor: "cubicles/cubicle_floor_ag_80x40.png", at: [9, 9], se: [[9, 11], [9, 12]], sw: [[11, 9], [12, 9]], posts: [[9, 11], [11, 9]],
+      props: [["cubicles/cubicle_desk_ag_se.png", 10.1, 10.1, 0.44], ["cubicles/cubicle_rack_ag_sw.png", 11.5, 9.8, 0.38], ["cubicles/cubicle_chair_sw.png", 11.5, 11.4, 0.3],
+        ["cubicles/cubicle_side_ag_sw.png", 9.55, 11.55, 0.34], ["cubicles/cubicle_storage_ag_se.png", 11.9, 10.85, 0.33]] },
+    { who: "chad", floor: "cubicles/cubicle_floor_chad_80x40.png", at: [9, 5], w: 4, h: 3, se: [[9, 5]], sw: [[11, 5], [12, 5]], posts: [[9, 6], [11, 5]],
+      props: [["cubicles/cubicle_desk_chad_se.png", 10.55, 5.45, 0.42], ["cubicles/cubicle_chair_sw.png", 11.45, 6.55, 0.3],
+        ["cubicles/cubicle_storage_chad_se.png", 12.1, 5.55, 0.31], ["cubicles/cubicle_side_chad_se.png", 9.2, 6.25, 0.32]] },
+    { who: "ace", floor: "cubicles/cubicle_floor_ace_80x40.png", at: [0, 5], w: 4, h: 3, se: [[4, 5]], sw: [[0, 8], [1, 8]], posts: [[4, 6], [2, 8]],
+      props: [["cubicles/cubicle_desk_ace_se.png", 1.15, 5.2, 0.4], ["cubicles/cubicle_chair_ace_se.png", 2.45, 6.8, 0.32],
+        ["cubicles/cubicle_side_ace_se.png", 2.95, 5.35, 0.34], ["cubicles/cubicle_storage_ace_se.png", 0.45, 6.75, 0.32]] },
+    { who: "chatgpt", floor: "cubicles/cubicle_floor_chatgpt_80x40.png", at: [5, 0], w: 3, h: 4, se: [[5, 3]], sw: [[7, 4]], posts: [[5, 4], [7, 4]],
+      props: [["cubicles/cubicle_desk_chatgpt_se.png", 5.45, 0.9, 0.4], ["cubicles/cubicle_chair_chatgpt_se.png", 6.1, 2.45, 0.32],
+        ["cubicles/cubicle_storage_chatgpt_se.png", 7.2, 1.55, 0.32], ["cubicles/cubicle_rack_chatgpt_se.png", 6.9, 0.55, 0.33]] }
+  ];
+  // What stands in the hallways between the cubicles (AG's handoff 194), as [file, tile x, tile y, scale]:
+  // two servers beside the progress board, a kitchenette, and two couches with a coffee table.
+  var COMMON = [["cubicles/office_common_server_se.png", 4.35, 0.25, 0.33], ["cubicles/office_common_server_se.png", 8.05, 0.25, 0.33],
+    ["cubicles/office_common_kitchenette_sw.png", 7.65, 11.4, 0.34], ["cubicles/office_common_couch_sw.png", 4.9, 11.4, 0.36],
+    ["cubicles/office_common_coffeetable_se.png", 5.65, 10.65, 0.32], ["cubicles/office_common_couch_se.png", 4.35, 9.75, 0.36]];
+  // The command centre: a 3 × 3 dais, and a console in two layers, one behind the owner and one in front.
+  var BOSS = { at: [5, 5], size: 3, foot: [7.15, 7.15], scale: 0.48, behind: 11.4, before: 12.6 };
+  // AG's office pack, by what it is used for. Sizes are the files' own, drawn at `scale`.
+  var PACK = {
+    floorA: { file: "office_floor_slate_1_80x40.png" }, floorB: { file: "office_floor_slate_2_80x40.png" },
+    dais: { file: "cubicles/boss_command_floor_80x40.png" },
+    glassLeft: { file: "cubicles/cubicle_partition_se.png", scale: 0.25 }, glassRight: { file: "cubicles/cubicle_partition_sw.png", scale: 0.25 },
+    post: { file: "cubicles/cubicle_post.png", scale: 0.25 },
+    bossBack: { file: "cubicles/boss_command_back_se.png", scale: 0.48 }, bossFront: { file: "cubicles/boss_command_front_se.png", scale: 0.48 },
+    wallLeft: { file: "office_wall_panel_se.png", scale: 0.25 }, wallRight: { file: "office_wall_panel_sw.png", scale: 0.25 },
+    windowLeft: { file: "office_wall_window_se.png", scale: 0.25 }, windowRight: { file: "office_wall_window_sw.png", scale: 0.25 },
+    desk: { file: "office_desk_sw.png", scale: 0.4 },
+    board: { file: "progress/progress_wall_board_2tile_sw.png", scale: 0.25 },
+    bossWall: { file: "bossboard/bossboard_wall_2tile_se.png", scale: 0.25 }
+  };
+
+  var canvas = document.getElementById("floor"), ctx = canvas.getContext("2d");
+  var stage = document.getElementById("stage");
+  var log = document.getElementById("log"), statusEl = document.getElementById("status");
+  var picker = document.getElementById("room"), mailEl = document.getElementById("mail");
+  var needs = document.getElementById("needs"), needsList = document.getElementById("needs-list");
+  var forgedEl = document.getElementById("forged"), markAll = document.getElementById("needs-clear");
+  var sayForm = document.getElementById("say"), sayTo = document.getElementById("say-to");
+  var sayText = document.getElementById("say-text"), sayNote = document.getElementById("say-note");
+  var sayReply = document.getElementById("say-reply"), sayReplyTo = document.getElementById("say-reply-to");
+  var saySend = document.getElementById("say-send");
+
+  function picture(file) {
+    var image = new Image(); image.onload = draw; image.src = ART + file; return image;
+  }
+  function ready(image) { return image.complete && image.naturalWidth > 0; }
+  var images = SHEETS.map(picture), speakingIcon = picture("comic/comic_speaking_icon.png");
+  Object.keys(PACK).forEach(function (use) { PACK[use].image = picture(PACK[use].file); });
+  function prop(given) { return { file: given[0], image: picture(given[0]), at: [given[1], given[2]], scale: given[3] }; }
+  CUBICLES.forEach(function (cubicle) {
+    cubicle.floor = { file: cubicle.floor, image: picture(cubicle.floor) };
+    cubicle.props = cubicle.props.map(prop);
+  });
+  COMMON = COMMON.map(prop);
+
+  var agents = {}, order = [], view = { s: 1, ox: 0, oy: 0 };
+  // One opening of one room. Every request and timer keeps the feed it began under and
+  // does nothing once another has replaced it, so a late answer never lands in a later view.
+  var feed = null, rooms = [], finding = false, misses = 0, ticks = 0;
+  function newFeed(room) {
+    return { room: room, clock: 0, cid: "", count: 0, seen: {}, loading: false, unread: {}, same: {}, waiting: [], caught: false,
+      lines: {}, forged: [], inboxKey: "", replyTo: null, asks: [], answers: {}, claims: {} };
+  }
+  // The label an agent goes by now, when the owner has said an earlier label is the same agent.
+  function who(mine, label) { return typeof mine.same[label] === "string" ? mine.same[label] : label; }
+
+  function getJson(url) {
+    return fetch(url).then(function (r) {
+      return r.json().then(function (d) { if (!r.ok || d.error) throw new Error(d.error || r.statusText); return d; });
+    });
+  }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function say(text, bad) { statusEl.textContent = text; statusEl.className = bad ? "bad" : ""; }
+
+  // ── The cast ────────────────────────────────────────────────────────────────
+  function hue(label) {
+    var h = 0; for (var i = 0; i < label.length; i++) h = (h * 31 + label.charCodeAt(i)) % 360; return h;
+  }
+  function freeSeat() {
+    var taken = {}; order.forEach(function (name) { taken[agents[name].seat] = 1; });
+    Object.keys(FIXED).forEach(function (name) { if (!agents[name]) taken[FIXED[name]] = 1; });
+    for (var i = 0; i < SEATS.length; i++) if (!taken[i]) return i;
+    return order.length % SEATS.length;
+  }
+  function agentFor(label) {
+    if (agents[label]) return agents[label];
+    var seat = FIXED[label] != null ? FIXED[label] : freeSeat();
+    var sheet = CAST[label] != null ? CAST[label] : GUEST_SHEET;
+    agents[label] = { label: label, seat: seat, sheet: sheet, hue: RING[label] != null ? RING[label] : hue(label), facing: "down", until: 0, spoke: 0 };
+    order.push(label);
+    return agents[label];
+  }
+
+  // ── Drawing ─────────────────────────────────────────────────────────────────
+  function iso(gx, gy) { return [(gx - gy) * TW / 2, (gx + gy) * TH / 2]; }
+  function toScreen(gx, gy, lift) {
+    var p = iso(gx, gy);
+    return [view.ox + p[0] * view.s, view.oy + (p[1] - (lift || 0)) * view.s];
+  }
+  function fit() {
+    var ratio = window.devicePixelRatio || 1, w = stage.clientWidth, h = stage.clientHeight;
+    canvas.width = Math.max(1, Math.round(w * ratio)); canvas.height = Math.max(1, Math.round(h * ratio));
+    // The room's box: the floor's diamond, the back walls above it, and room for the nearest name plates below.
+    var roomW = (COLS + ROWS) * TW / 2, roomH = (COLS + ROWS) * TH / 2 + WALL + PLATES;
+    view.s = Math.max(0.4, Math.min(w / (roomW + 24), h / (roomH + 12)));
+    view.ox = w / 2 + (ROWS - COLS) * TW / 4 * view.s;
+    view.oy = (h - roomH * view.s) / 2 + WALL * view.s;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  }
+  function poly(points, fill, stroke) {
+    ctx.beginPath(); ctx.moveTo(points[0][0], points[0][1]);
+    for (var i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); }
+  }
+  // A piece of the pack with its lower-left corner at `x`, `y` on screen. False until it has loaded.
+  function place(piece, x, y) {
+    if (!ready(piece.image)) return false;
+    var k = (piece.scale || 1) * view.s, w = piece.image.naturalWidth * k, h = piece.image.naturalHeight * k;
+    ctx.drawImage(piece.image, x, y - h, w, h);
+    return true;
+  }
+  function within(gx, gy, at, sx, sy) { return gx >= at[0] && gx < at[0] + sx && gy >= at[1] && gy < at[1] + (sy || sx); }
+  // The floor of a tile: its cubicle's colour, the dais under the command centre, or plain slate.
+  function floorOf(gx, gy) {
+    var own = CUBICLES.filter(function (cubicle) { return within(gx, gy, cubicle.at, cubicle.w || ZONE, cubicle.h || ZONE); })[0];
+    if (own) return own.floor;
+    return within(gx, gy, BOSS.at, BOSS.size) ? PACK.dais : (gx + gy) % 2 ? PACK.floorA : PACK.floorB;
+  }
+  function drawFloor() {
+    var corners = [toScreen(0, 0), toScreen(COLS, 0), toScreen(COLS, ROWS), toScreen(0, ROWS)];
+    poly(corners, "#1c2a36");
+    var half = TW / 2 * view.s, tall = TH * view.s;
+    for (var gy = 0; gy < ROWS; gy++) for (var gx = 0; gx < COLS; gx++) {
+      var piece = floorOf(gx, gy), top = toScreen(gx, gy);
+      if (place(piece, top[0] - half, top[1] + tall)) continue;
+      var tile = [top, toScreen(gx + 1, gy), toScreen(gx + 1, gy + 1), toScreen(gx, gy + 1)];
+      poly(tile, (gx + gy) % 2 ? "#1a2631" : "#1e2c38", "rgba(67,220,255,.14)");
+    }
+  }
+  function drawWalls() {
+    var done = true, n, at;
+    // Left back edge, far corner last so nearer panels do not cover it; then the right back edge.
+    for (n = ROWS - 1; n >= 0; n--) {
+      at = toScreen(0, n + 1);
+      if (n === BOSS_WALL_AT + 1 && drawBossWall(at[0], at[1])) { n--; continue; }
+      done = place(n % 3 === 1 ? PACK.windowLeft : PACK.wallLeft, at[0], at[1]) && done;
+    }
+    for (n = 0; n < COLS; n++) {
+      at = toScreen(n, 0);
+      if (n === BOARD_AT && drawBoard(at[0], toScreen(n + 2, 0)[1])) { n++; continue; }
+      var low = toScreen(n + 1, 0);
+      done = place(n % 3 === 1 ? PACK.windowRight : PACK.wallRight, at[0], low[1]) && done;
+    }
+    if (done) return;
+    var a = toScreen(0, ROWS), b = toScreen(0, 0), c = toScreen(COLS, 0), up = WALL * view.s;
+    poly([a, b, [b[0], b[1] - up], [a[0], a[1] - up]], "#1a2733", "#33485a");
+    poly([b, c, [c[0], c[1] - up], [b[0], b[1] - up]], "#22323f", "#33485a");
+    ctx.strokeStyle = "rgba(67,220,255,.55)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(a[0], a[1] - up * 0.62); ctx.lineTo(b[0], b[1] - up * 0.62);
+    ctx.lineTo(c[0], c[1] - up * 0.62); ctx.stroke();
+  }
+  // The progress board with its lower-left corner at `x`, `y`, and a bar a project on its screen.
+  // False until its picture has loaded; the two wall panels are drawn instead.
+  function drawBoard(x, y) {
+    if (!place(PACK.board, x, y)) return false;
+    var k = PACK.board.scale * view.s, top = y - PACK.board.image.naturalHeight * k, on = BOARD_SCREEN;
+    var shown = progress.projects.slice(0, 4), rows = Math.max(3, shown.length), band = on.tall / rows;
+    // A point of the slanted screen: `u` across (0 to 1), `v` pixels down from its top edge.
+    var point = function (u, v) { return [x + (on.x + on.wide * u) * k, top + (on.y + on.drop * u + v) * k]; };
+    var bar = function (from, to, v, ink) { poly([point(from, v), point(to, v), point(to, v + band * 0.5), point(from, v + band * 0.5)], ink); };
+    shown.forEach(function (project, i) {
+      var v = band * (i + 0.25), done = project.done / project.total, half = project.partial / project.total / 2;
+      bar(0.06, 0.94, v, "rgba(8,13,18,.9)");
+      var paused = project.status === "paused", a = 0.06, b = a + 0.88 * done, c = b + 0.88 * half;
+      if (done) bar(a, b, v, paused ? "#8a94a0" : "#3ee0c0");
+      if (half) bar(b, c, v, paused ? "#b9a26a" : "#f0c767");
+    });
+    return true;
+  }
+  // The boss board on the left back wall, its lower-left corner at `x`, `y`: a bay is lit when its
+  // count is above nothing. False until its picture has loaded; the two wall panels are drawn instead.
+  function drawBossWall(x, y) {
+    if (!place(PACK.bossWall, x, y)) return false;
+    var k = PACK.bossWall.scale * view.s, top = y - PACK.bossWall.image.naturalHeight * k, on = BOSS_SCREEN;
+    var point = function (u, v) { return [x + (on.x + on.wide * u) * k, top + (on.y - on.rise * u + v) * k]; };
+    var score = feed ? bossScore(feed) : null, lit = score ? [score.blocking, score.open, score.open, score.answered] : [];
+    BAYS.forEach(function (bay, i) {
+      if (lit[i] > 0) poly([point(bay[0], on.from), point(bay[0] + BAY_WIDE, on.from), point(bay[0] + BAY_WIDE, on.to), point(bay[0], on.to)], bay[1]);
+    });
+    return true;
+  }
+  // A box at grid `at` [x, y, height above the floor], of `size` [wide, deep, tall], in `faces` [top, left, right].
+  function drawBox(at, size, faces) {
+    var w = size[0], d = size[1], h = size[2];
+    var p = function (x, y, z) { return toScreen(at[0] + x, at[1] + y, at[2] + z); };
+    poly([p(0, d, 0), p(w, d, 0), p(w, d, h), p(0, d, h)], faces[1]);
+    poly([p(w, 0, 0), p(w, d, 0), p(w, d, h), p(w, 0, h)], faces[2]);
+    poly([p(0, 0, h), p(w, 0, h), p(w, d, h), p(0, d, h)], faces[0], "rgba(67,220,255,.35)");
+  }
+  // A piece standing on tile `gx`, `gy`: centred on the tile, its foot on the tile's near corner.
+  function stand(piece, gx, gy) {
+    if (!ready(piece.image)) return false;
+    var foot = toScreen(gx + 1, gy + 1), wide = piece.image.naturalWidth * piece.scale * view.s;
+    return place(piece, foot[0] - wide / 2, foot[1] + 4 * view.s);
+  }
+  function drawDesk(agent) {
+    var seat = SEATS[agent.seat];
+    if (stand(PACK.desk, seat[0], seat[1] + 1)) return;
+    drawBox([seat[0] + 0.02, seat[1] + 1.1, 0], [0.96, 0.5, 10], ["#3a5063", "#263746", "#1c2a35"]);
+  }
+  // A piece whose foot is at the grid point `gx`, `gy`, centred on it.
+  function plant(piece, gx, gy) {
+    if (!ready(piece.image)) return false;
+    var foot = toScreen(gx, gy), wide = piece.image.naturalWidth * piece.scale * view.s;
+    return place(piece, foot[0] - wide / 2, foot[1]);
+  }
+  // Everything that stands in the room besides the characters, each with the depth it is drawn at:
+  // a thing on a tile has that tile's x + y, so what is nearer the viewer is drawn later.
+  function furniture() {
+    var things = [
+      { depth: BOSS.behind, draw: function () { plant(PACK.bossBack, BOSS.foot[0], BOSS.foot[1]); } },
+      { depth: BOSS.before, draw: function () { plant(PACK.bossFront, BOSS.foot[0], BOSS.foot[1]); } }
+    ];
+    var standing = function (piece) {
+      things.push({ depth: piece.at[0] + piece.at[1], draw: function () { stand(piece, piece.at[0], piece.at[1]); } });
+    };
+    CUBICLES.forEach(function (cubicle) {
+      cubicle.se.forEach(function (at) {
+        things.push({ depth: at[0] + at[1] - 0.5, draw: function () { var low = toScreen(at[0], at[1] + 1); place(PACK.glassLeft, low[0], low[1]); } });
+      });
+      cubicle.sw.forEach(function (at) {
+        things.push({ depth: at[0] + at[1] - 0.5, draw: function () { place(PACK.glassRight, toScreen(at[0], at[1])[0], toScreen(at[0] + 1, at[1])[1]); } });
+      });
+      cubicle.posts.forEach(function (at) {
+        things.push({ depth: at[0] + at[1] - 0.9, draw: function () { plant(PACK.post, at[0], at[1]); } });
+      });
+      cubicle.props.forEach(standing);
+    });
+    COMMON.forEach(standing);
+    return things;
+  }
+  function drawRing(agent, now) {
+    var seat = SEATS[agent.seat], c = toScreen(seat[0] + 0.5, seat[1] + 0.5), lit = agent.until > now;
+    ctx.beginPath(); ctx.ellipse(c[0], c[1], 26 * view.s, 13 * view.s, 0, 0, Math.PI * 2);
+    var ring = RING_STYLE[agent.label];
+    ctx.strokeStyle = ring ? "hsl(" + agent.hue + "," + ring.s + "%," + (lit ? ring.lit : ring.idle) + "%)" : "hsl(" + agent.hue + ",85%," + (lit ? 72 : 52) + "%)";
+    ctx.lineWidth = lit ? 3 : 2; ctx.stroke();
+  }
+  // Keep the guest sheet intact for chatgpt and other visitors.
+  var pinkSheet;
+  function desktopPinkSheet(source) {
+    if (pinkSheet) return pinkSheet;
+    var sheet = document.createElement("canvas");
+    sheet.width = source.naturalWidth; sheet.height = source.naturalHeight;
+    pinkSheet = source;
+    try {
+      var pen = sheet.getContext("2d");
+      pen.drawImage(source, 0, 0);
+      var pixels = pen.getImageData(0, 0, sheet.width, sheet.height), data = pixels.data;
+      for (var i = 0; i < data.length; i += 4) {
+        var r = data[i], g = data[i + 1], b = data[i + 2];
+        if (data[i + 3] && b > r && r > g && b - g > 18) {
+          data[i] = b;
+          data[i + 2] = g + (b - g) * 0.49;
+        }
+      }
+      pen.putImageData(pixels, 0, 0);
+      pinkSheet = sheet;
+    } catch (err) { /* Keep the original sprite if pixel access is unavailable. */ }
+    return pinkSheet;
+  }
+  var goldSheet;
+  function aceGoldSheet(source) {
+    if (goldSheet) return goldSheet;
+    var sheet = document.createElement("canvas");
+    sheet.width = source.naturalWidth; sheet.height = source.naturalHeight;
+    goldSheet = source;
+    try {
+      var pen = sheet.getContext("2d");
+      pen.drawImage(source, 0, 0);
+      var pixels = pen.getImageData(0, 0, sheet.width, sheet.height), data = pixels.data;
+      for (var i = 0; i < data.length; i += 4) {
+        var r = data[i], g = data[i + 1], b = data[i + 2];
+        if (data[i + 3] && ((b > r && r > g && b - g > 18) || (b > g + 16 && r > g + 8))) {
+          data[i] = Math.min(255, Math.round(b * 1.12));
+          data[i + 1] = Math.round(b * 0.84);
+          data[i + 2] = Math.round(g * 0.45);
+        }
+      }
+      pen.putImageData(pixels, 0, 0);
+      goldSheet = sheet;
+    } catch (err) { /* Keep the original sprite if pixel access is unavailable. */ }
+    return goldSheet;
+  }
+  function drawCharacter(agent, now) {
+    var seat = SEATS[agent.seat], feet = toScreen(seat[0] + 0.5, seat[1] + 0.5), image = images[agent.sheet];
+    var speaking = agent.until > now, row = ROW[speaking ? "work" : agent.facing];
+    var frame = speaking && !STILL ? Math.floor(now / 110) % SHEET_COLS : 0;
+    var w = CELL_W * view.s, h = CELL_H * view.s;
+    if (ready(image)) {
+      ctx.imageSmoothingEnabled = false;                    // characters are pixel art at whole cells
+      if (agent.label === "chatgpt-desktop" && agent.sheet === GUEST_SHEET) image = desktopPinkSheet(image);
+      else if (agent.label === "ace" && agent.sheet === GUEST_SHEET) image = aceGoldSheet(image);
+      ctx.drawImage(image, frame * CELL_W, row * CELL_H, CELL_W, CELL_H, feet[0] - w / 2, feet[1] - h + 6 * view.s, w, h);
+      ctx.imageSmoothingEnabled = true;
+    }
+  }
+  function ago(agent, now) {
+    if (!agent.spoke) return "";
+    var minutes = Math.floor((now - agent.spoke) / 60000);
+    return minutes < 1 ? "spoke just now" : minutes < 60 ? "spoke " + minutes + " min ago" : "spoke over an hour ago";
+  }
+  function waitingFor(label) { return feed && feed.unread[label] > 0 ? feed.unread[label] : 0; }
+  function drawPlates(cast, now) {
+    cast.forEach(function (agent) {
+      var seat = SEATS[agent.seat], down = agent.seat === OWNER_SEAT ? 1.5 : agent.seat < GUESTS_FROM ? 1.9 : 1.7;
+      var at = toScreen(seat[0] + 0.5, seat[1] + down), y = at[1] + 6 * view.s;
+      // What waits for the owner is listed in the inbox beside the room, not on a plate.
+      var unread = agent.label === OWNER ? 0 : waitingFor(agent.label);
+      var wide = drawPlate(agent.label, at[0], y, "#e6eef5", 11);
+      if (agent.until > now && ready(speakingIcon)) {
+        ctx.imageSmoothingEnabled = false;                  // pixel art, like the characters
+        ctx.drawImage(speakingIcon, Math.round(at[0] - wide / 2 - 28), Math.round(y - 12), 24, 24);
+        ctx.imageSmoothingEnabled = true;
+      }
+      if (unread) drawPlate("✉ " + unread, at[0] + wide / 2 + 20, y, "#f0c767", 11);
+      var spoke = ago(agent, now);
+      if (spoke) drawPlate(spoke, at[0], y + 18, "#8497a8", 10);
+    });
+  }
+  function drawPlate(text, x, y, ink, size) {
+    ctx.font = "600 " + Math.max(10, Math.round(size * view.s)) + "px system-ui, sans-serif";
+    var w = ctx.measureText(text).width + 12;
+    ctx.fillStyle = "rgba(8,13,18,.85)"; ctx.fillRect(x - w / 2, y - 9, w, 18);
+    ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y);
+    return w;
+  }
+  function draw() {
+    var now = Date.now();
+    ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+    drawFloor(); drawWalls();
+    var cast = order.map(function (name) { return agents[name]; });
+    cast.forEach(function (agent) { drawRing(agent, now); });
+    // Back to front: each thing is drawn at the depth of the tile it stands on.
+    var things = furniture();
+    cast.forEach(function (agent) {
+      var depth = SEATS[agent.seat][0] + SEATS[agent.seat][1];
+      things.push({ depth: depth, draw: function () { drawCharacter(agent, now); } });
+      if (agent.seat >= GUESTS_FROM) things.push({ depth: depth + 1, draw: function () { drawDesk(agent); } });
+    });
+    things.sort(function (a, b) { return a.depth - b.depth; });
+    things.forEach(function (thing) { thing.draw(); });
+    drawPlates(cast, now);
+    var busy = cast.some(function (agent) { return agent.until > now; });
+    if (busy && !STILL) requestAnimationFrame(draw);
+  }
+
+  // ── Speaking ────────────────────────────────────────────────────────────────
+  function addressees(message) {
+    if (!message.to || !message.to.length) return "";
+    return " → " + message.to.map(function (to) { return to === "*" ? "everyone" : to; }).join(", ");
+  }
+  // While an agent speaks, its figure works, a speaking mark sits by its name, and its panel
+  // in the strip is outlined and brought into view.
+  function speak(agent, message, line) {
+    var stay = Math.min(30000, 8000 + message.body.length * 40);
+    agent.until = Date.now() + stay; agent.line = line;
+    // The strip follows the newest panel only for a reader already at its end: someone reading
+    // further back keeps their place.
+    var following = log.scrollHeight - log.scrollTop - log.clientHeight < 40 + line.offsetHeight;
+    line.classList.add("speaking"); if (following) bring(line, false);
+    setTimeout(function () { line.classList.remove("speaking"); if (agent.line === line) draw(); }, stay);
+  }
+  function turnListeners(speaker, message) {
+    var from = SEATS[speaker.seat], sx = from[0] - from[1];
+    order.forEach(function (name) {
+      var agent = agents[name]; if (agent === speaker) return;
+      var hears = message.to.some(function (to) { return to === "*" || who(feed, to) === name; });
+      var seat = SEATS[agent.seat], dx = sx - (seat[0] - seat[1]);
+      agent.facing = !hears ? "down" : dx > 0 ? "right" : dx < 0 ? "left" : "down";
+    });
+  }
+
+  // ── Transcript ──────────────────────────────────────────────────────────────
+  function metaOf(message) {
+    var meta = el("div", "meta");
+    meta.append("#" + message.clock + " ", el("b", "", message.from || "(typed into the room)"),
+      addressees(message) + " · " + message.type + (message.needs_owner ? " · needs the owner" : ""));
+    if (message.owner_sent === UNCONFIRMED) meta.append(" · ", el("span", "flag", NOT_MINE));
+    if (message.owner_sent === SIGNED) meta.append(" · signed with the owner's key");
+    if (message.owner_sent === UNCHECKED) meta.append(" · could not be checked");
+    if (message.owner_sent === BY_PHONE) {
+      var badge = el("img", "badge"); badge.src = ART + BOSS_ART.phone; badge.alt = "";
+      meta.append(" · ", badge, " from your phone, through the Telegram bridge on this computer");
+    }
+    return meta;
+  }
+  function addLine(message) {
+    var atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    var kind = message.owner_sent === UNCONFIRMED ? "forged" : message.owner_sent ? "mine" : message.needs_owner ? "owner" : "";
+    var line = el("li", kind), role = message.from ? who(feed, message.from) : "";
+    var art = COMIC[role] || COMIC.guest, alert = kind === "forged" || kind === "owner";
+    line.style.backgroundImage = "url(" + ART + (alert ? ALERT_BG : art[1]) + ")";
+    var bust = el("img", "bust"), balloon = el("div", "balloon");
+    if (role === "chatgpt-desktop") bust.style.filter = "hue-rotate(60deg) brightness(1.08)";
+    bust.src = ART + art[0]; bust.alt = ""; bust.width = 88; bust.height = 88;
+    balloon.append(metaOf(message), el("div", "text", message.body));
+    line.append(bust, balloon);
+    log.append(line);
+    if (atEnd) log.scrollTop = log.scrollHeight;
+    return line;
+  }
+  // Bring a panel into view by moving the strip alone, never the page around it: to the middle
+  // of the strip, or else only as far as is needed to show it.
+  function bring(line, middle) {
+    var top = line.offsetTop - log.offsetTop, room = log.clientHeight, tall = line.offsetHeight;
+    if (middle) log.scrollTop = top - Math.max(0, (room - tall) / 2);
+    else if (top < log.scrollTop) log.scrollTop = top;
+    else if (top + tall > log.scrollTop + room) log.scrollTop = top + tall - room;
+  }
+  function reveal(line) {
+    bring(line, true); line.classList.add("mark");
+    setTimeout(function () { line.classList.remove("mark"); }, 2500);
+  }
+
+  // ── The boss board ──────────────────────────────────────────────────────────
+  // Every message of the room that an agent marked as needing the owner, counted here from what
+  // the page has read. One is answered once the owner replied to it in a message that is vouched
+  // for (sent from this window, signed, or taken from the owner's phone): a reply that only says
+  // it is the owner's, or could not be checked, closes nothing.
+  var bossPlate = document.getElementById("boss"), bossDrawer = document.getElementById("boss-drawer"), bossList = document.getElementById("boss-list");
+  function answers(message) {
+    return message.from === OWNER && !!message.reply_to && !!message.owner_sent && message.owner_sent !== UNCONFIRMED && message.owner_sent !== UNCHECKED;
+  }
+  // A reply under the owner's name, vouched for or not.
+  function claims(message) { return message.from === OWNER && !!message.reply_to; }
+  function stateOf(mine, ask) { return mine.answers[ask.cid] ? "answered" : ask.type === BLOCKED ? "blocking" : "open"; }
+  function bossScore(mine) {
+    var score = { blocking: 0, open: 0, answered: 0, oldest: null };
+    mine.asks.forEach(function (ask) {
+      var state = stateOf(mine, ask);
+      if (state === "answered") { score.answered++; return; }
+      score.open++; if (state === "blocking") score.blocking++;
+      if (!score.oldest) score.oldest = ask;
+    });
+    return score;
+  }
+  function bossEntry(mine, ask, state) {
+    var item = el("li", state), pill = el("span", "pill", state), acts = el("div", "acts"), meta = metaOf(ask), line = mine.lines[ask.cid], answer = mine.answers[ask.cid];
+    var claim = mine.claims[ask.cid];
+    function act(text, work) {
+      var button = el("button", "", text); button.type = "button"; button.addEventListener("click", work); acts.append(button);
+    }
+    item.style.backgroundImage = "url(" + ART + BOSS_ART.rows[state] + ")";
+    item.dataset.cid = ask.cid;
+    pill.style.backgroundImage = "url(" + ART + BOSS_ART.pills[state] + ")"; meta.prepend(pill);
+    if (line) act("Show in the transcript", function () { reveal(line); });
+    if (token && ask.from && state !== "answered") act("Reply", function () { replyTo(mine, ask); openBoss(false); sayText.focus(); });
+    item.append(meta, el("div", "", ask.body.length > NEED_CHARS ? ask.body.slice(0, NEED_CHARS) + "…" : ask.body));
+    if (answer) item.append(el("div", "meta", "You answered in #" + answer.clock));
+    else if (claim) item.append(el("div", "meta", "Reply seen in #" + claim.clock + (claim.owner_sent === UNCHECKED ? ", but it could not be checked" : ", but it is not confirmed as yours") + ". This stays open."));
+    item.append(acts);
+    return item;
+  }
+  // Blocking first, then the rest that wait, oldest first; then the latest that were answered,
+  // the newest answer first. The list is built again each time, so the place the owner was at is
+  // kept: how far it was scrolled, and the row and button that had the keyboard.
+  function showBoss(mine) {
+    if (mine !== feed) return;
+    var score = bossScore(mine), by = { blocking: [], open: [], answered: [] }, scroll = bossDrawer.querySelector(".scroll"), top = scroll.scrollTop;
+    var held = bossList.contains(document.activeElement) ? document.activeElement : null, heldRow = held && held.closest("li");
+    var heldCid = heldRow && heldRow.dataset.cid, heldAct = held && held.textContent;
+    mine.asks.forEach(function (ask) { by[stateOf(mine, ask)].push(ask); });
+    by.answered.sort(function (a, b) { return mine.answers[b.cid].clock - mine.answers[a.cid].clock; });
+    document.getElementById("boss-blocking").textContent = score.blocking; document.getElementById("boss-open").textContent = score.open;
+    document.getElementById("boss-oldest").textContent = score.oldest ? "#" + score.oldest.clock : "–";
+    document.getElementById("boss-answered").textContent = score.answered;
+    bossPlate.hidden = false;
+    bossPlate.setAttribute("aria-label", "Boss board: " + score.blocking + " blocking, " + score.open + " waiting for you" +
+      (score.oldest ? ", the oldest is message " + score.oldest.clock : "") + ", " + score.answered + " answered. Show the list.");
+    bossList.textContent = "";
+    by.blocking.concat(by.open).forEach(function (ask) { bossList.append(bossEntry(mine, ask, stateOf(mine, ask))); });
+    if (by.answered.length > ANSWERED_SHOWN) bossList.append(el("li", "more", "Answered: the " + ANSWERED_SHOWN + " latest of " + by.answered.length + " are shown."));
+    by.answered.slice(0, ANSWERED_SHOWN).forEach(function (ask) { bossList.append(bossEntry(mine, ask, "answered")); });
+    if (!mine.asks.length) bossList.append(el("li", "more", "Nothing in this room asks for you."));
+    scroll.scrollTop = top;
+    if (held) keepPlace(scroll, heldCid, heldAct);
+    draw();
+  }
+  // Give the keyboard back to the same button of the same row; if that button is gone (the row
+  // was answered), to the row's first button; if the row is gone, to the list itself.
+  function keepPlace(scroll, cid, act) {
+    var row = Array.from(bossList.children).filter(function (li) { return cid && li.dataset.cid === cid; })[0];
+    var buttons = row ? Array.from(row.querySelectorAll("button")) : [];
+    var same = buttons.filter(function (button) { return button.textContent === act; })[0];
+    (same || buttons[0] || scroll).focus({ preventScroll: true });
+  }
+  function openBoss(open) {
+    bossDrawer.hidden = !open; bossPlate.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!open && bossDrawer.contains(document.activeElement)) bossPlate.focus();
+  }
+  bossPlate.style.backgroundImage = "url(" + ART + BOSS_ART.plate + ")"; document.getElementById("boss-icon").src = ART + BOSS_ART.icon;
+  bossPlate.addEventListener("click", function () { openBoss(bossDrawer.hidden); });
+  document.getElementById("boss-close").addEventListener("click", function () { openBoss(false); });
+  document.addEventListener("keydown", function (event) { if (event.key === "Escape" && !bossDrawer.hidden) openBoss(false); });
+
+  // ── The owner's inbox ───────────────────────────────────────────────────────
+  // What the server lists for the owner after the owner's reading position: messages
+  // addressed to the owner or to everyone, and every message of a type that asks for
+  // the owner. Marking read moves that position; it answers and approves nothing.
+  var token = "";                                           // the window's write token; none, no writing
+  // The token belongs to one run of the window. A page opened before the window was started
+  // again still holds the old one, and the window answers its writes with a bare "forbidden".
+  // The page then asks for the token again. If it has changed, the page keeps the new one and
+  // the refusal says why. The refused write is never sent again from here: the owner sends it.
+  var RESTARTED = "Concierge was started again since this page was opened";
+  // Asking for the token again takes LOOKUP_MS at the longest: the refusal is already known and
+  // must not wait on it. A lookup that ran out of time is stopped, and its answer is never kept.
+  // Lookups are numbered as they start. An answer is kept only when no later lookup has been
+  // kept already, so an answer that arrives late never puts an older token back.
+  var LOOKUP_MS = 4000, lookups = 0, learned = 0;
+  function lookUpToken() {
+    var mine = ++lookups, stop = new AbortController();
+    return new Promise(function (done) {
+      var over = false, timer = setTimeout(function () { end(""); stop.abort(); }, LOOKUP_MS);
+      function end(now) {
+        if (over) return;
+        over = true; clearTimeout(timer);
+        if (now && mine > learned) { learned = mine; token = now; }
+        done();
+      }
+      // "no-store": the browser's cache makes a second request for one address wait for the first.
+      fetch("/api/meta", { signal: stop.signal, cache: "no-store" }).then(function (r) {
+        return r.ok ? r.json() : null;
+      }).then(function (d) {
+        end(d && typeof d.csrf_token === "string" ? d.csrf_token : "");
+      }, function () { end(""); });
+    });
+  }
+  // What to tell the caller whose write was refused under the token `used`: the refusal as it
+  // came, or, when the page now holds another token, that Concierge was started again.
+  function freshToken(used, refusal) {
+    return lookUpToken().then(function () {
+      if (!token || token === used) return refusal;
+      var again = new Error(RESTARTED); again.status = refusal.status; again.restarted = true;
+      return again;
+    });
+  }
+  function postJson(url, body) {
+    var used = token;
+    return fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": used },
+      body: JSON.stringify(body) }).then(function (r) {
+      return r.json().then(function (d) {
+        if (r.ok && !d.error) return d;
+        var refused = new Error(d.error || r.statusText); refused.status = r.status;
+        if (r.status !== 403 || d.error !== "forbidden") throw refused;
+        return freshToken(used, refused).then(function (told) { throw told; });
+      });
+    });
+  }
+  function showForged(mine) {
+    var count = mine.forged.length;
+    forgedEl.hidden = count === 0 && !ownerTrouble; forgedEl.textContent = "";
+    if (ownerTrouble) forgedEl.append("Messages from the owner cannot be checked just now: " + ownerTrouble + ". ");
+    if (count) {
+      var show = el("button", "", "Show");
+      show.type = "button"; show.addEventListener("click", function () { reveal(mine.forged[count - 1]); });
+      forgedEl.append(count + (count === 1 ? " message says" : " messages say") + " it is from the owner but was " +
+        NOT_MINE + ". It authorizes nothing. ", show);
+    }
+    needs.hidden = count === 0 && mine.waiting.length === 0;
+  }
+  function markRead(mine, cid) {
+    postJson("/api/coord/owner/read", { room: mine.room, cid: cid }).then(function () {
+      if (mine === feed) { mine.inboxKey = ""; guarded(mine, TROUBLE); }
+    }).catch(function (e) { if (mine === feed) say("Could not mark read: " + e.message + (e.restarted ? ". Mark it again." : ""), true); });
+  }
+  function inboxEntry(mine, message) {
+    var item = el("li"), body = message.body, acts = el("div", "acts"), line = mine.lines[message.cid];
+    function act(text, work) {
+      var button = el("button", "", text); button.type = "button"; button.addEventListener("click", work); acts.append(button);
+    }
+    if (line) act("Show in the transcript", function () { reveal(line); });
+    if (token && message.from) act("Reply", function () { replyTo(mine, message); });
+    if (token) act("Mark read up to here", function () { markRead(mine, message.cid); });
+    item.append(metaOf(message), el("div", "", body.length > NEED_CHARS ? body.slice(0, NEED_CHARS) + "…" : body), acts);
+    return item;
+  }
+  function showInbox(mine, unread) {
+    mine.waiting = unread; needsList.textContent = "";
+    unread.forEach(function (message) { needsList.append(inboxEntry(mine, message)); });
+    markAll.hidden = !token || unread.length === 0;
+    showForged(mine);
+  }
+  // Asked again only when the room has grown or the owner's count has changed.
+  function loadInbox(mine) {
+    var key = mine.clock + ":" + (mine.unread[OWNER] || 0);
+    if (key === mine.inboxKey) return;
+    return getJson("/api/coord/owner/inbox?room=" + encodeURIComponent(mine.room)).then(function (d) {
+      if (mine !== feed) return;
+      mine.inboxKey = key; showInbox(mine, d.unread || []);
+    });
+  }
+  markAll.addEventListener("click", function () {
+    if (feed && feed.waiting.length) markRead(feed, feed.waiting[feed.waiting.length - 1].cid);
+  });
+
+  // ── Speaking as the owner ───────────────────────────────────────────────────
+  // Only the Office inside Concierge can speak: it holds the window's write token. The
+  // box sends to everyone in the room or to one agent; clicking an agent picks that agent.
+  function listeners() {
+    return order.filter(function (label) { return label !== OWNER; }).sort();
+  }
+  function showListeners() {
+    // The agent the owner chose stays chosen while the list is rebuilt, even when that agent
+    // is not (or not yet) shown: a message is never quietly widened to everyone.
+    var names = listeners(), chosen = sayTo.value || EVERYONE;
+    var absent = chosen !== EVERYONE && names.indexOf(chosen) < 0;
+    var wanted = [EVERYONE].concat(names, absent ? ["+" + chosen] : []).join("\n");
+    if (sayTo.dataset.names !== wanted) {
+      sayTo.dataset.names = wanted; sayTo.textContent = "";
+      var all = el("option", "", "Everyone in the room (" + names.length + " shown here)"); all.value = EVERYONE;
+      sayTo.append(all);
+      names.forEach(function (name) { var option = el("option", "", name); option.value = name; sayTo.append(option); });
+      if (absent) { var kept = el("option", "", chosen + " (not shown here)"); kept.value = chosen; sayTo.append(kept); }
+      sayTo.value = chosen;
+    }
+    if (sayNote.className !== "bad" && sayNote.dataset.kept !== "1") {
+      sayNote.textContent = sayTo.value === EVERYONE ? "Goes to every agent that reads this room, shown here or not."
+        : "Addressed to " + sayTo.value + ". The others can still read it.";
+    }
+  }
+  function addressTo(label) {
+    if (sayForm.hidden || listeners().indexOf(label) < 0) return;
+    sayTo.value = label; sayNote.className = ""; showListeners(); sayText.focus();
+  }
+  function replyTo(mine, message) {
+    mine.replyTo = message; sayReply.hidden = false;
+    sayReplyTo.textContent = "Replying to #" + message.clock + " from " + message.from;
+    showListeners(); addressTo(who(mine, message.from));
+  }
+  function dropReply() { if (feed) feed.replyTo = null; sayReply.hidden = true; }
+  document.getElementById("say-reply-drop").addEventListener("click", dropReply);
+  sayTo.addEventListener("change", function () { sayNote.className = ""; sayNote.dataset.kept = ""; showListeners(); });
+  // One send at a time. `outbox` is that send while it is on its way, and afterwards for as
+  // long as its outcome is not known: the same words to the same place go out again under the
+  // same draft id, and the room never takes one draft twice.
+  var outbox = null;
+  // Why owner messages cannot be checked, when they cannot (the key file or the list of what
+  // the window sent is unreadable). The key route says so at every look, mail or no mail.
+  // When it changes, the room is read again, because what each owner message reads as changes.
+  var ownerTrouble = "";
+  function takeTrouble(trouble) {
+    trouble = typeof trouble === "string" ? trouble : "";
+    if (trouble === ownerTrouble) return;
+    ownerTrouble = trouble;
+    if (!feed) return;
+    var mine = feed, reply = mine.replyTo;
+    startAgain(mine); mine.replyTo = reply; sayReply.hidden = !reply;
+    showListeners(); showForged(mine); guarded(mine, TROUBLE);
+  }
+  function draftId() {
+    var bytes = new Uint8Array(16), id = "d-";
+    window.crypto.getRandomValues(bytes);
+    bytes.forEach(function (b) { id += (b < 16 ? "0" : "") + b.toString(16); });
+    return id;
+  }
+  function sameSend(a, b) { return a.room === b.room && a.to === b.to && a.reply === b.reply && a.text === b.text; }
+  // The send is over: empty only what belonged to it. Words typed since, a reply chosen
+  // since, and anything written after moving to another room all stay.
+  function sendDone(went) {
+    if (!feed || feed.room !== went.room) return;
+    if (sayText.value === went.text) sayText.value = "";
+    if ((feed.replyTo ? feed.replyTo.cid : null) === went.reply) dropReply();
+  }
+  function sendNote(text, bad) { sayNote.className = bad ? "bad" : ""; sayNote.textContent = text;
+    sayNote.dataset.kept = text && !bad ? "1" : ""; if (!text) showListeners(); }
+  sayForm.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var mine = feed, text = sayText.value;
+    if (!mine || !text.trim() || saySend.disabled) return;
+    var went = { room: mine.room, to: sayTo.value, reply: mine.replyTo ? mine.replyTo.cid : null, text: text };
+    if (outbox && sameSend(outbox, went)) went = outbox; else went.draft = draftId();
+    outbox = went;
+    var body = { room: went.room, to: [went.to], type: went.reply ? "reply" : "note", body: text, draft: went.draft };
+    if (went.reply) body.reply_to = went.reply;
+    sending = true; fitSend();
+    postJson("/api/coord/owner/send", body).then(function (d) {
+      outbox = null; sendDone(went);
+      if (d.recorded === false) sendNote("Sent, but it could not be marked as sent from this window, so it may read as not yours. It is in the room: do not send it again.", true);
+      else sendNote(d.repeat ? "That was already in the room. It was not sent twice." : "");
+      if (mine === feed) guarded(mine, TROUBLE);
+    }).catch(function (e) {
+      // A refusal (4xx) means this try posted nothing. Anything else leaves it unknown, and
+      // from then on the draft keeps its id through every later refusal, until an answer
+      // says what became of it: an earlier try may be in the room.
+      var refused = e.status >= 400 && e.status < 500;
+      if (!refused) went.unknown = true;
+      if (e.restarted && !went.unknown) { outbox = null; sendNote("Not sent: " + RESTARTED + ". Your words are still here. Press Send to send them.", true); }
+      else if (refused && !went.unknown) { outbox = null; sendNote("Not sent: " + e.message, true); }
+      else if (refused) sendNote("Not sent this time: " + e.message + ". An earlier try of this message may be in the room; send again and it cannot be posted twice.", true);
+      else sendNote("It is not known whether this was sent: " + e.message + ". Send again to find out; it cannot be posted twice.", true);
+    }).then(function () { sending = false; fitSend(); });
+  });
+
+  // ── The owner's key ─────────────────────────────────────────────────────────
+  // Until the owner makes a key, what they send is marked as sent from this window.
+  // With a key, the window signs what they send, and sends nothing while the key is
+  // locked. The passphrase goes to this computer's Concierge only, to open the key;
+  // the page keeps neither it nor the key.
+  var keyNote = document.getElementById("key-note"), keyAct = document.getElementById("key-act");
+  var keyPass = document.getElementById("key-pass"), keyAgain = document.getElementById("key-again");
+  var key = { state: "none", mark: "", making: false, trouble: "" }, sending = false;
+  var KEY_NOTES = {
+    unlocked: "Signed with your key ", locked: "Your key is locked. Unlock it to speak.",
+    changed: "The owner key file was changed by something other than this window. Nothing is sent until that is looked into.",
+    none: "Sent as from this window, not signed.", making: "Choose a passphrase of 8 or more characters. It cannot be recovered."
+  };
+  var KEY_ACTS = { unlocked: "Lock", locked: "Unlock", none: "Set a passphrase", making: "Make the key" };
+  function showKey() {
+    var shown = key.state === "none" && key.making ? "making" : key.state;
+    keyNote.className = key.trouble || shown === "changed" ? "bad" : "";
+    keyNote.textContent = key.trouble || KEY_NOTES[shown] + (shown === "unlocked" ? key.mark + "." : "");
+    keyPass.hidden = shown !== "locked" && shown !== "making"; keyAgain.hidden = shown !== "making";
+    keyAct.hidden = shown === "changed"; keyAct.textContent = KEY_ACTS[shown] || "";
+    fitSend();
+  }
+  // Nothing is sent while a message is on its way, or while there is a key and it is not open.
+  function fitSend() { saySend.disabled = sending || key.state === "locked" || key.state === "changed"; }
+  function takeKey(d) {
+    key.state = typeof d.state === "string" && KEY_NOTES[d.state] ? d.state : "changed";
+    key.mark = typeof d.mark === "string" ? d.mark : "";
+    if (key.state !== "none") key.making = false;
+    showKey(); takeTrouble(d.trouble);
+  }
+  function loadKey() {
+    getJson("/api/coord/owner/key").then(takeKey).catch(function () { /* asked again at the next tick */ });
+  }
+  function keyStep(path, body) {
+    key.trouble = "";
+    postJson("/api/coord/owner/key/" + path, body).then(function (d) {
+      keyPass.value = ""; keyAgain.value = ""; takeKey(d);
+    }).catch(function (e) { key.trouble = e.restarted ? RESTARTED + ". Nothing was changed. Try again." : e.message; showKey(); });
+  }
+  keyAct.addEventListener("click", function () {
+    if (key.state === "unlocked") return keyStep("lock", {});
+    if (key.state === "locked") return keyStep("unlock", { passphrase: keyPass.value });
+    if (!key.making) { key.making = true; key.trouble = ""; showKey(); keyPass.focus(); return; }
+    if (keyPass.value !== keyAgain.value) { key.trouble = "The two passphrases are not the same."; showKey(); return; }
+    keyStep("create", { passphrase: keyPass.value });
+  });
+  // Enter in a passphrase field is for the key, never for sending the message.
+  [keyPass, keyAgain].forEach(function (field) {
+    field.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") { event.preventDefault(); keyAct.click(); }
+    });
+  });
+  // Clicking a character, its desk or its name plate addresses the box to that agent.
+  canvas.addEventListener("click", function (event) {
+    var box = canvas.getBoundingClientRect(), x = event.clientX - box.left, y = event.clientY - box.top;
+    var hit = listeners().filter(function (label) {
+      var seat = SEATS[agents[label].seat], feet = toScreen(seat[0] + 0.5, seat[1] + 0.5);
+      return Math.abs(x - feet[0]) < 40 * view.s && y > feet[1] - CELL_H * view.s && y < feet[1] + 60 * view.s;
+    });
+    if (hit.length) addressTo(hit[0]);
+  });
+  // The token is given to this app's own pages. The Office on its own, outside the
+  // Concierge window, only reads.
+  function allowSpeaking() {
+    if (window.parent === window) return;
+    getJson("/api/meta").then(function (d) {
+      token = typeof d.csrf_token === "string" ? d.csrf_token : "";
+      sayForm.hidden = !token; showKey(); loadKey();
+      if (feed) { feed.inboxKey = ""; showListeners(); showBoss(feed); } // the board's Reply buttons need the token too
+    }).catch(function () { /* reading still works */ });
+  }
+
+  // ── Has mail ────────────────────────────────────────────────────────────────
+  function showMail(mine, unread) {
+    mine.unread = unread || {};
+    // An earlier label of an agent can never mark anything read, so it is not listed.
+    var holders = Object.keys(mine.unread).filter(function (label) { return mine.unread[label] > 0 && who(mine, label) === label; }).sort();
+    mailEl.textContent = ""; mailEl.hidden = holders.length === 0;
+    if (!holders.length) return;
+    mailEl.append("Not yet marked read: ");
+    holders.forEach(function (label, i) {
+      mailEl.append(i ? " · " : "", label + " ", el("b", "", String(mine.unread[label])));
+    });
+  }
+
+  // ── The room feed ───────────────────────────────────────────────────────────
+  var TROUBLE = "Cannot reach Concierge: ", LABELS = " · names are labels typed by the sender, not verified";
+  function clearRoom() {
+    agents = {}; order = []; log.textContent = "";
+    needsList.textContent = ""; needs.hidden = true; mailEl.textContent = ""; mailEl.hidden = true;
+    forgedEl.hidden = true; markAll.hidden = true; sayReply.hidden = true;
+    agentFor(OWNER); // the owner is always in the room, at the console
+  }
+  // `wait` is how long until the message is spoken in the room; below zero, it is not spoken.
+  // `live` is true for a message that arrived while the page was open: only then is the time
+  // it was spoken known, because a message carries a position and no time.
+  function take(mine, message, wait, live) {
+    if (mine.seen[message.cid]) return;
+    mine.seen[message.cid] = true; mine.clock = message.clock; mine.cid = message.cid; mine.count++;
+    var line = addLine(message);
+    mine.lines[message.cid] = line;
+    if (message.owner_sent === UNCONFIRMED) mine.forged.push(line);
+    if (message.needs_owner) mine.asks.push(message);
+    if (answers(message)) mine.answers[message.reply_to] = message;
+    else if (claims(message)) mine.claims[message.reply_to] = message;
+    if (message.needs_owner || claims(message)) showBoss(mine);
+    if (!message.from) return;
+    var agent = agentFor(who(mine, message.from));
+    if (live) agent.spoke = Date.now();
+    if (wait < 0) return;
+    setTimeout(function () {
+      if (mine !== feed || agents[agent.label] !== agent) return;
+      turnListeners(agent, message); speak(agent, message, line); draw();
+    }, wait);
+  }
+  // The server says `reset` when the message this page holds at its position is no longer
+  // there: the room was deleted and started again. What is on screen is then another
+  // room's history, so it is cleared and the room is read again from its first message.
+  // Each fresh start is a new `turn` of the feed: an answer asked for in an earlier turn
+  // belongs to what was on screen then, and is dropped when it arrives.
+  function startAgain(mine) {
+    mine.turn = (mine.turn || 0) + 1;
+    clearRoom(); mine.clock = 0; mine.cid = ""; mine.count = 0; mine.seen = {}; mine.unread = {}; mine.waiting = []; mine.caught = false;
+    mine.lines = {}; mine.forged = []; mine.inboxKey = ""; mine.replyTo = null; mine.asks = []; mine.answers = {}; mine.claims = {};
+    showBoss(mine);
+  }
+  // A feed has `caught` up once the room's history, as it stood when the page opened it,
+  // has been read to its end. Until then every message is history, however many requests
+  // (or failed requests) that takes: only a message that arrives after that is `live`.
+  function load(mine) {
+    var url = "/api/coord/room?room=" + encodeURIComponent(mine.room) + "&after=" + mine.clock +
+      (mine.cid ? "&at=" + encodeURIComponent(mine.cid) : "");
+    var turn = mine.turn || 0;
+    return getJson(url).then(function (d) {
+      if (mine !== feed || turn !== (mine.turn || 0)) return;
+      if (d.reset) startAgain(mine);
+      mine.same = d.same && typeof d.same === "object" ? d.same : {};
+      var live = mine.caught, messages = d.messages || [];
+      var from = live ? 0 : d.more ? Infinity : Math.max(0, messages.length - REPLAY);
+      messages.forEach(function (message, i) { take(mine, message, i < from ? -1 : (i - from) * REPLAY_GAP_MS, live); });
+      if (!d.more) mine.caught = true;
+      showMail(mine, d.unread); showForged(mine); showListeners();
+      say(mine.count + (mine.count === 1 ? " message" : " messages") + LABELS);
+      draw();
+      return d.more ? load(mine) : loadInbox(mine);
+    });
+  }
+  // One read of a feed at a time. A read asked for while another is on its way is not lost:
+  // it runs as soon as that one ends, so a fresh start is always followed by a full read.
+  function guarded(mine, trouble) {
+    if (mine.loading) { mine.again = true; return; }
+    mine.loading = true; mine.again = false;
+    load(mine).catch(function (e) {
+      if (mine === feed) say(trouble + e.message + ". Trying again.", true);
+    }).then(function () {
+      mine.loading = false;
+      if (mine.again && mine === feed) guarded(mine, trouble);
+    });
+  }
+  function openRoom(name) {
+    feed = newFeed(name); clearRoom(); showBoss(feed);
+    history.replaceState(null, "", "/office?room=" + encodeURIComponent(name));
+    say("Opening " + name + "…");
+    guarded(feed, "Cannot open " + name + ": ");
+  }
+
+  // ── Finding rooms ───────────────────────────────────────────────────────────
+  // The list is asked for again until there is a room to open, and now and then
+  // after that, so a first room or a new one shows up without reloading the page.
+  function listRooms(found) {
+    var wanted = feed ? feed.room : new URLSearchParams(location.search).get("room") || "";
+    if (wanted && found.indexOf(wanted) < 0) found = [wanted].concat(found);
+    if (found.join("\n") !== rooms.join("\n")) {
+      rooms = found; picker.textContent = "";
+      rooms.forEach(function (name) { var option = el("option", "", name); option.value = name; picker.append(option); });
+    }
+    if (rooms.length) picker.value = wanted || rooms[0];
+    if (!feed && rooms.length) openRoom(picker.value);
+    if (!rooms.length) say("No project rooms yet. One appears when an agent posts to coord/<project>. Still looking.");
+  }
+  function findRooms() {
+    if (finding) return;
+    finding = true;
+    getJson("/api/coord/rooms").then(function (d) { misses = 0; listRooms(d.rooms || []); }).catch(function (e) {
+      misses++;
+      if (!feed) say(TROUBLE + e.message + ". Trying again.", true);
+    }).then(function () { finding = false; });
+  }
+  // ── Project progress ────────────────────────────────────────────────────────
+  // What the clock keeper last measured. It is an agent's claim, shown as such; the percentages
+  // are counted by Concierge from the steps the keeper listed.
+  var progress = { state: "none", projects: [] }, progressEl = document.getElementById("progress");
+  var progressList = document.getElementById("progress-list"), progressNote = document.getElementById("progress-note");
+  var STEP_WORDS = { done: "done", partial: "partly done", todo: "not started" };
+  function meter(project) {
+    var paused = project.status === "paused", card = el("li", paused ? "paused" : "");
+    card.style.backgroundImage = "url(" + ART + METER.card + ")";
+    var pctText = project.percent_text != null ? project.percent_text : String(project.percent);
+    var unitWords = project.has_units ? " · " + project.units_accepted + "/" + project.units_planned + " units" : "";
+    var words = pctText + "%" + unitWords + " · " + (paused ? "paused" : "active");
+    card.setAttribute("aria-label", project.name + ": " + pctText + " percent, " + (paused ? "paused" : "active") + "; " +
+      project.done + " of " + project.total + " steps done, " + project.partial + " partly done" +
+      (project.has_units ? ", " + project.units_accepted + " of " + project.units_planned + " units accepted" : ""));
+    if (project.note) card.title = project.note;
+    var top = el("div", "top"); top.append(el("span", "name", project.name), el("span", "pct", words));
+    var track = el("div", "track"); track.style.backgroundImage = "url(" + ART + METER.track + ")";
+    var done = 100 * project.done / project.total;
+    var half = project.has_units && typeof project.percent_tenths === "number"
+      ? Math.max(0, project.percent_tenths / 10 - done)
+      : 50 * project.partial / project.total;
+    [[0, done, paused ? METER.paused : METER.done], [done, half, paused ? METER.paused : METER.partial]].forEach(function (part) {
+      if (!part[1]) return;
+      var fill = el("div", "fill"); fill.style.left = part[0] + "%"; fill.style.width = part[1] + "%";
+      fill.style.backgroundImage = "url(" + ART + part[2] + ")"; fill.style.backgroundPosition = "-" + (2 * part[0]) + "px 0";
+      track.append(fill);
+    });
+    // The pips are a list of the steps. The picture is decoration; the step's name and state are
+    // text beside it that is read out but not drawn, so nothing here is only in a tooltip.
+    var pips = el("ol", "pips"); pips.setAttribute("aria-label", "Steps of " + project.name);
+    project.steps.forEach(function (step) {
+      var unitNote = step.units_planned != null
+        ? " (" + step.units_accepted + "/" + step.units_planned + (step.units_provisional ? " provisional" : "") + ")"
+        : "";
+      var words = step.name + ": " + STEP_WORDS[step.state] + unitNote;
+      var item = el("li"), pip = el("img"); pip.src = ART + PIPS[step.state]; pip.width = 12; pip.height = 12;
+      pip.alt = ""; item.title = words;
+      item.append(pip, el("span", "unseen", words));
+      pips.append(item);
+    });
+    var row = el("div", "row"); row.append(track, pips);
+    card.append(top, row);
+    return card;
+  }
+  function showProgress(d) {
+    var known = d && (d.state === "ok" || d.state === "unreadable");
+    progress = d && d.state === "ok" ? d : { state: known ? d.state : "none", projects: [] };
+    progressEl.hidden = !known; progressList.textContent = "";
+    progress.projects.forEach(function (project) { progressList.append(meter(project)); });
+    document.getElementById("progress-keeper").textContent = progress.state !== "ok" ? "" :
+      (progress.keeper || "no name given") + (progress.measured_at ? " · measured " + progress.measured_at : "");
+    var skipped = progress.skipped > 0 ? progress.skipped + (progress.skipped === 1 ? " project" : " projects") + " could not be counted and " +
+      (progress.skipped === 1 ? "is" : "are") + " not shown. " : "";
+    progressNote.className = known && d.state === "unreadable" || skipped ? "bad" : "";
+    progressNote.textContent = known && d.state === "unreadable" ? "The clock keeper's measurement cannot be read: " + d.why + "."
+      : skipped + "An agent's own measurement, not verified.";
+    fit(); draw();
+  }
+  // A failed look keeps what is shown and says it may be old; the next look is a minute away.
+  function loadProgress() {
+    getJson("/api/coord/progress").then(showProgress).catch(function (e) {
+      progressEl.hidden = false; progressNote.className = "bad"; // said even when no strip was showing
+      progressNote.textContent = "Could not ask for the clock keeper's measurement (" + e.message + "). What is shown may be old.";
+    });
+  }
+  // With no room open the list is asked for on every tick at first, then every fifth
+  // (FIND_EVERY) once it has failed a few times; with a room open, every fifth.
+  function tick() {
+    ticks++;
+    var due = ticks % FIND_EVERY === 0 || (!feed && misses < FIND_EVERY);
+    if (due) findRooms();
+    if (feed) guarded(feed, TROUBLE);
+    loadKey();
+    if (ticks % PROGRESS_EVERY === 0) loadProgress();
+  }
+
+  picker.addEventListener("change", function () { openRoom(picker.value); });
+  window.addEventListener("resize", function () { fit(); draw(); });
+  document.getElementById("progress-icon").src = ART + METER.icon;
+  fit(); draw(); findRooms(); allowSpeaking(); loadProgress(); setInterval(tick, POLL_MS);
+  setInterval(draw, AGO_MS);                                 // keeps "spoke … ago" current
+})();
+</script>
+</body>
+</html>
