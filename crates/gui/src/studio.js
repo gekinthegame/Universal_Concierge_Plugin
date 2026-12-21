@@ -2046,18 +2046,13 @@ async function runSearch() {
   });
 }
 
-// The app opens on the Studio canvas (first tab). Activate it + load its sites up
-// front, since the graph (loaded below) is no longer the landing view.
+// Only the session token is needed before the first user action. The Memories
+// tab loads its own tree on demand. Never put a store scan behind the busy overlay.
 showView("canvas");
-safely(cvLoadSites);
-safely(async () => {
-  await Promise.all([loadMeta(), loadNames(), loadRooms(), loadMe(), loadRequests(), loadContacts(), loadProfile()]);
-  await refreshPrivacy();
-});
-// Stats (the store/DAG rail) are informational and the slowest call, so they
-// load in the background — the UI is interactive as soon as the graph is ready.
+safely(loadMeta).then(() => quietly(cvLoadSites));
+[loadRooms, loadMe, loadRequests, loadContacts, loadProfile, refreshPrivacy].forEach(quietly);
 logSystem("data platter mounted — watching the concierge", "ok");
-quietly(loadStats);
+quietly(pollStats);
 quietly(pollActivity);
 quietly(loadSidekickStatus);
 window.setInterval(() => quietly(async () => {

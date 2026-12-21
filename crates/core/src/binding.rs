@@ -2130,7 +2130,14 @@ impl CoreBinding for MemCli {
             .0
             .parse()
             .map_err(|e| Error::CidNotFound(format!("invalid cid {}: {e}", cid.0)))?;
-        let store = self.open_store()?;
+        // lookup only reads blocks and tombstones. Resolving the key above is the
+        // last step that needs names. Cloning the name index here for every row
+        // makes both the Memories list and room history quadratic on JSON stores.
+        let root = self.store_dir()?;
+        let store = mem::store::Store::new(
+            mem::blockstore::LocalBlocks::new(root.join("blocks")),
+            mem::names::NameIndex::from_map(root.join("names.json"), HashMap::new()),
+        );
         match store
             .lookup(&parsed)
             .map_err(|e| Error::CidNotFound(format!("{e}")))?

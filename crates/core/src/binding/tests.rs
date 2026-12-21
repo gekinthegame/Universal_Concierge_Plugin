@@ -203,6 +203,22 @@ mod tests {
     }
 
     #[test]
+    fn resolved_cid_reads_leave_the_name_index_cold() {
+        let dir = temp_workdir("cid-read");
+        let mem = MemCli::new(&dir);
+        let cid = mem
+            .put_blob(b"memory", "text/plain")
+            .expect("store fixture");
+        mem.bind("latest", &cid).expect("bind fixture");
+        let reader = MemCli::new(&dir);
+        let record = reader.get(&CidOrName::Cid(cid.clone())).expect("read cid");
+        assert!(matches!(record, Record::Live { cid: found, .. } if found == cid));
+        assert!(reader.names_cache.lock().unwrap().is_none());
+        assert_eq!(reader.resolve("latest").unwrap(), cid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn resolve_unbound_name_is_typed_error() {
         let dir = temp_workdir("unbound");
         let mem = MemCli::new(&dir);

@@ -227,9 +227,22 @@ function sessionOf(names) {
   return "loose";
 }
 function sessionLabel(s) { return s === "loose" ? "loose records" : "session " + s.slice(0, 8); }
-async function loadGraphTree() {
-  const names = await getJson("/api/names");
-  renderGraphTree(names, byId("graph-tree"));
+let pendingTree = null;
+function loadGraphTree() {
+  if (pendingTree) return pendingTree;
+  const tree = byId("graph-tree");
+  const hint = tree.querySelector(".tree-status") || node("div", "empty tree-status");
+  hint.textContent = "Loading memories…";
+  hint.setAttribute("role", "status");
+  if (!tree.hasChildNodes()) tree.append(hint);
+  pendingTree = getJson("/api/names")
+    .then(names => renderGraphTree(names, tree))
+    .catch(error => {
+      hint.textContent = "Couldn’t load memories. Select Refresh to try again.";
+      throw error;
+    })
+    .finally(() => { pendingTree = null; });
+  return pendingTree;
 }
 function ftFolder({ open, icon, label, count, key, body, badge }) {
   const head = node("button", "ft-row ft-folder-row" + (open ? " open" : ""));

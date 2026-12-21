@@ -80,7 +80,15 @@ fn shutdown(mem: &MemCli) -> ! {
 
 /// Drop the reuse lock so a second mount doesn't try to reach this now-dead server.
 fn remove_gui_lock(mem: &MemCli) {
-    if let Some(path) = gui_lock_path(mem) {
+    let Some(path) = gui_lock_path(mem) else {
+        return;
+    };
+    // A --no-reuse server can outlive or be outlived by the first window.
+    let owner = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|record| record.get("pid")?.as_u64());
+    if owner == Some(u64::from(std::process::id())) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -100,7 +108,10 @@ pub fn serve_with_options(mem: MemCli, addr: &str, options: GuiOptions) -> CoreR
     // Record {pid, port} so a second mount of the same store reuses this server
     // instead of spawning a duplicate (the uniform "auto-open" contract).
     if let Ok(local) = listener.local_addr() {
-        write_gui_lock(&mem, local.port());
+        // Keep the first live GUI discoverable during a temporary --no-reuse run.
+        if running_gui_port(&mem).is_none() {
+            write_gui_lock(&mem, local.port());
+        }
     }
     // Launch the app window in a wallet browser we *own* (a dedicated, persistent
     // `--user-data-dir`), then watch that child process. Closing the window — or a crash
@@ -114,7 +125,7 @@ pub fn serve_with_options(mem: MemCli, addr: &str, options: GuiOptions) -> CoreR
         match mem.store_dir().ok().map(|dir| dir.join("brave-profile")) {
             Some(profile) => {
                 if let Some(child) = open_app_window(&url, &profile) {
-                    spawn_browser_watch(mem.clone(), child);
+                    spawn_browser_watch(mem.clone(), child, profile);
                 }
             }
             None => {
@@ -967,13 +978,15 @@ pub fn open_app_window(url: &str, profile_dir: &std::path::Path) -> Option<std::
 /// backgrounded or minimized window, whose process stays alive, never does. A child that
 /// dies within the first few seconds is treated as a singleton hand-off / failed launch
 /// rather than a real close: we stop watching and leave the server up for Ctrl-C.
-fn spawn_browser_watch(mem: MemCli, mut child: std::process::Child) {
+fn spawn_browser_watch(mem: MemCli, mut child: std::process::Child, profile: std::path::PathBuf) {
     let started = std::time::Instant::now();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         match child.try_wait() {
             Ok(Some(_)) => {
-                if started.elapsed() < std::time::Duration::from_secs(3) {
+                if started.elapsed() < std::time::Duration::from_secs(3)
+                    || handed_off_to_browser(&profile, child.id())
+                {
                     return; // hand-off / failed launch — not a user close
                 }
                 shutdown(&mem); // never returns
@@ -982,6 +995,19 @@ fn spawn_browser_watch(mem: MemCli, mut child: std::process::Child) {
             Err(_) => return,     // can't observe the child — don't risk a spurious exit
         }
     });
+}
+
+// Chromium on macOS/Linux forwards --app to the process that owns this profile.
+// Under load the launcher can take longer than the watchdog grace period to exit.
+fn handed_off_to_browser(profile: &std::path::Path, child_pid: u32) -> bool {
+    let Ok(lock) = std::fs::read_link(profile.join("SingletonLock")) else {
+        return false;
+    };
+    let owner = lock
+        .to_str()
+        .and_then(|label| label.rsplit_once('-'))
+        .and_then(|(_, pid)| pid.parse::<u32>().ok());
+    owner.is_some_and(|pid| pid > 0 && pid != child_pid)
 }
 
 pub(super) fn serve_connection(
@@ -1171,5 +1197,34 @@ fn reason_phrase(status: u16) -> &'static str {
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_preserves_other_gui_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = MemCli::new(dir.path());
+        write_gui_lock(&mem, 4173);
+        let path = gui_lock_path(&mem).unwrap();
+        remove_gui_lock(&mem);
+        assert!(!path.exists());
+        let other = br#"{"pid":0,"port":4174}"#;
+        std::fs::write(&path, other).unwrap();
+        remove_gui_lock(&mem);
+        assert_eq!(std::fs::read(path).unwrap(), other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_browser_handoff_is_distinct_from_a_closed_window() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!handed_off_to_browser(dir.path(), 42));
+        std::os::unix::fs::symlink("a-mac-42", dir.path().join("SingletonLock")).unwrap();
+        assert!(!handed_off_to_browser(dir.path(), 42));
+        assert!(handed_off_to_browser(dir.path(), 43));
     }
 }
