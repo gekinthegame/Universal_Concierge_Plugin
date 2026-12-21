@@ -388,6 +388,7 @@ fn live_work_builds_files_via_manifest_and_per_file() {
         host: "http://127.0.0.1:11434".to_string(),
         name: name.to_string(),
         provider: "ollama".to_string(),
+        api_key_env: None,
     };
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().join("workspace");
@@ -571,6 +572,16 @@ fn work_iterates_the_manifest_passing_already_written_paths() {
 
     let report = s.work("two files").unwrap();
     assert_eq!(report.files.len(), 2);
+    assert_eq!(report.token_stats.planner_model, "concierge");
+    assert_eq!(report.token_stats.worker_model, "worker");
+    assert_eq!(report.token_stats.worker_calls, 2);
+    assert!(report.token_stats.worker_prompt_chars > 0);
+    assert!(report.token_stats.worker_output_chars > 0);
+    assert_eq!(
+        report.token_stats.est_tokens_offloaded_to_worker,
+        (report.token_stats.worker_prompt_chars + report.token_stats.worker_output_chars)
+            .div_ceil(4)
+    );
     assert_eq!(
         std::fs::read_to_string(workspace.join("src/a.ts")).unwrap(),
         "export class Alpha {}\n"

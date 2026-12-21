@@ -14,10 +14,76 @@ mod tests {
         (dir, mem)
     }
 
+    /// RAII: disable kernel routing for the duration of a test (`CONCIERGE_NO_KERNEL=1`) while
+    /// holding `ENV_LOCK`. Read routes prefer a running kernel (`kernel_get` → `send_supervised`,
+    /// which will even spawn one), so without this an in-process test on a machine with a live
+    /// node would read the *real* store instead of its tempdir `mem`. Serialized against the
+    /// kernel-routing tests (`with_kernel_env`/`with_kernel_disabled`), which also take `ENV_LOCK`.
+    struct KernelOff {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl KernelOff {
+        fn on() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = std::env::var_os("CONCIERGE_NO_KERNEL");
+            std::env::set_var("CONCIERGE_NO_KERNEL", "1");
+            Self { _lock: lock, prev }
+        }
+    }
+    impl Drop for KernelOff {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(value) => std::env::set_var("CONCIERGE_NO_KERNEL", value),
+                None => std::env::remove_var("CONCIERGE_NO_KERNEL"),
+            }
+        }
+    }
+
     fn canvas_project(mem: &MemCli, name: &str) -> std::path::PathBuf {
         let path = mem.store_dir().unwrap().join("canvas").join(name);
         std::fs::create_dir_all(&path).expect("canvas project dir");
         path
+    }
+
+    fn signed_land_json(
+        mem: &MemCli,
+        options: &GuiOptions,
+        csrf: &str,
+        name: &str,
+        renderer: &str,
+    ) -> String {
+        let render = match renderer {
+            "babylon3d" => serde_json::json!({"babylon3d": {"scene": format!("{name}.glb")}}),
+            _ => serde_json::json!({"phaser2d": {"tilemap": format!("{name}.json")}}),
+        };
+        let request_body = serde_json::json!({
+            "name": name,
+            "coordinates": { "x": 0, "y": 0 },
+            "renderer": renderer,
+            "portals": [],
+            "residents": [],
+            "render": render,
+        })
+        .to_string();
+        let response = route_request(
+            mem,
+            options,
+            &post(
+                "/api/homestead/land/build",
+                &request_body,
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some(csrf),
+            ),
+        );
+        assert_eq!(
+            response.status,
+            200,
+            "signing land {name} failed: {}",
+            body(&response)
+        );
+        body(&response)
     }
 
     fn body(response: &Response) -> String {
@@ -72,6 +138,18 @@ mod tests {
         match old_no_kernel {
             Some(value) => std::env::set_var("CONCIERGE_NO_KERNEL", value),
             None => std::env::remove_var("CONCIERGE_NO_KERNEL"),
+        }
+        result
+    }
+
+    fn with_workspace_env<R>(workspace: &Path, f: impl FnOnce() -> R) -> R {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let old_workspace = std::env::var_os("CONCIERGE_WORKSPACE");
+        std::env::set_var("CONCIERGE_WORKSPACE", workspace);
+        let result = f();
+        match old_workspace {
+            Some(value) => std::env::set_var("CONCIERGE_WORKSPACE", value),
+            None => std::env::remove_var("CONCIERGE_WORKSPACE"),
         }
         result
     }
@@ -173,6 +251,7 @@ mod tests {
     #[test]
     fn names_record_and_meta_endpoints_return_live_data() {
         let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         let cid = put_named(&mem, "latest", "<img src=x onerror=alert(1)>");
         let names = body(&handle(&mem, "/api/names", ""));
         let record = body(&handle(&mem, "/api/record", "name=latest"));
@@ -271,6 +350,7 @@ mod tests {
     #[test]
     fn graph_checkpoint_stats_and_guarded_car_preview_cover_the_plan_views() {
         let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         let root = put_named(&mem, "root", "explore me");
         let public = put_named(&mem, "public", "safe export");
         let checkpoint = mem.checkpoint("head", &root, None).expect("checkpoint");
@@ -299,7 +379,7 @@ mod tests {
         assert!(graph.contains(&root.0));
         assert!(graph.contains("checkpoint_root"));
         assert!(checkpoints.contains("\"label\":\"head\""));
-        assert!(stats.contains("\"car_size\":"));
+        assert!(stats.contains("\"reachable\":"));
         assert!(stats.contains("\"pin_status\":"));
         // Phase B: stats always reports publishing readiness (opt-in signal).
         assert!(stats.contains("\"publishing_ready\":"));
@@ -318,6 +398,7 @@ mod tests {
         // Phase B: an absent publishing node is a normal "not set up yet" state,
         // surfaced as opt-in guidance — never a startup failure or error status.
         let (dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         // Pin the backend at a guaranteed-closed local port.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let dead_port = listener.local_addr().unwrap().port();
@@ -416,6 +497,81 @@ mod tests {
     }
 
     #[test]
+    fn homestead_resident_emits_a_goto_event_for_the_land() {
+        // Host-side half of AI droid control: POST a target tile → a shaped `resident_goto`
+        // event is returned (and pushed to the Homestead feed, which the land animates).
+        let (_dir, mem) = store();
+        let opts = GuiOptions::default();
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let resp = handle_mutation(
+            &mem,
+            &opts,
+            "/api/homestead/resident",
+            r#"{"role":"Builder","gx":12,"gy":8}"#,
+        );
+        assert_eq!(resp.status, 200);
+        let v = json(&body(&resp));
+        assert_eq!(v["ok"].as_bool(), Some(true));
+        assert_eq!(v["event"]["type"].as_str(), Some("resident_goto"));
+        assert_eq!(v["event"]["role"].as_str(), Some("builder")); // normalised to lower-case
+        assert_eq!(v["event"]["gx"].as_f64(), Some(12.0));
+        // A relative step uses dx/dy → resident_move.
+        let step = handle_mutation(
+            &mem,
+            &opts,
+            "/api/homestead/resident",
+            r#"{"role":"auditor","dx":1,"dy":0}"#,
+        );
+        assert_eq!(step.status, 200);
+        assert_eq!(
+            json(&body(&step))["event"]["type"].as_str(),
+            Some("resident_move")
+        );
+        // Missing role or coordinates → a clean 400, never a panic.
+        assert_eq!(
+            handle_mutation(&mem, &opts, "/api/homestead/resident", r#"{"gx":1,"gy":2}"#).status,
+            400
+        );
+        assert_eq!(
+            handle_mutation(&mem, &opts, "/api/homestead/resident", r#"{"role":"builder"}"#).status,
+            400
+        );
+    }
+
+    #[test]
+    fn homestead_events_drain_queued_resident_commands_from_the_mcp_bridge() {
+        // The MCP `move_resident` tool queues commands to <store>/canvas/.resident-commands
+        // (the MCP↔GUI filesystem bridge); the events poll drains them into the feed so the
+        // land animates the droid. Here we verify the GUI half end to end.
+        let (_dir, mem) = store();
+        let opts = GuiOptions::default();
+        let canvas = mem.store_dir().unwrap().join("canvas");
+        std::fs::create_dir_all(&canvas).unwrap();
+        std::fs::write(
+            canvas.join(".resident-commands"),
+            "{\"role\":\"builder\",\"gx\":5,\"gy\":7}\n{\"role\":\"auditor\",\"dx\":-1,\"dy\":0}\n",
+        )
+        .unwrap();
+        let feed = body(&handle_with_options(&mem, &opts, "/api/homestead/events", ""));
+        let parsed: serde_json::Value = serde_json::from_str(&feed).unwrap();
+        let events = parsed["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "resident_goto" && e["role"] == "builder" && e["gx"] == 5.0),
+            "drained a resident_goto for the builder: {feed}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "resident_move" && e["role"] == "auditor"),
+            "drained a resident_move for the auditor: {feed}"
+        );
+        // The command file is consumed so it doesn't replay on the next poll.
+        assert!(!canvas.join(".resident-commands").exists());
+    }
+
+    #[test]
     fn studio_publish_checkpoints_record_list_and_restore() {
         let (dir, mem) = store();
         // A "published" folder with its index.html.
@@ -488,6 +644,7 @@ mod tests {
     #[test]
     fn tombstone_record_returns_a_receipt_instead_of_an_error() {
         let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         let cid = mem
             .put_node(&Node {
                 kind: "memory".to_string(),
@@ -496,6 +653,7 @@ mod tests {
             .expect("put");
         mem.gc(&GcPolicy {
             keep_checkpoints: Some(0),
+            sweep_fresh: true,
         })
         .expect("gc");
         let response = handle(&mem, "/api/record", &format!("cid={}", cid.0));
@@ -905,6 +1063,26 @@ mod tests {
         assert!(ghtml.contains("TONEMAPPING_ACES"));
         assert!(ghtml.contains("createDefaultEnvironment"));
 
+        // A Land project: a self-contained, dependency-free page that already speaks the
+        // capability bridge (source-pinned rpc + fs.*) — the "create → pin → it's a land" path.
+        let land = body(&mutation_canvas_new(
+            &mem,
+            &serde_json::json!({ "name": "My Homestead", "kind": "land" }).to_string(),
+        ));
+        let land: serde_json::Value = serde_json::from_str(&land).unwrap();
+        let land_path = std::path::PathBuf::from(land["path"].as_str().unwrap());
+        assert!(land_path.join("index.html").is_file());
+        assert!(land_path.join("style.css").is_file());
+        // No engine bundled — it always renders, even under Brave's farbled canvas.
+        assert!(!land_path.join("babylon.js").exists() && !land_path.join("phaser.min.js").exists());
+        let lhtml = std::fs::read_to_string(land_path.join("index.html")).unwrap();
+        assert!(lhtml.contains("My Homestead"));
+        // The inlined bridge client: source-pinned to the host, rpc envelope, fs.* helpers.
+        assert!(lhtml.contains("e.source !== w.parent"));
+        assert!(lhtml.contains("rpc-reply") && lhtml.contains("\"rpc\""));
+        assert!(lhtml.contains("fs.write") && lhtml.contains("fs.read") && lhtml.contains("fs.list"));
+        assert!(lhtml.contains("window.Concierge"));
+
         // A duplicate name is refused (no silent overwrite).
         let dup = mutation_canvas_new(
             &mem,
@@ -1288,6 +1466,84 @@ mod tests {
             headers,
             body: body.to_string(),
         }
+    }
+
+    fn get(path: &str, host: Option<&str>) -> ParsedRequest {
+        let mut headers = HashMap::new();
+        if let Some(host) = host {
+            headers.insert("host".to_string(), host.to_string());
+        }
+        ParsedRequest {
+            method: "GET".to_string(),
+            target: path.to_string(),
+            headers,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn domain_providers_endpoint_returns_catalog() {
+        let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
+        let options = GuiOptions::default();
+        let response = route_request(
+            &mem,
+            &options,
+            &get("/api/domain/providers", Some("127.0.0.1")),
+        );
+        assert_eq!(response.status, 200, "{}", body(&response));
+        let text = body(&response);
+        assert!(text.contains("\"id\":\"porkbun\""));
+        assert!(text.contains("\"id\":\"unstoppable\""));
+        assert!(text.contains("\"replaces_record_sets_on_update\":true"));
+    }
+
+    #[test]
+    fn domain_plan_endpoint_returns_dnslink_review() {
+        let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
+        let options = options_with_csrf("tok");
+        let request_body = serde_json::json!({
+            "domain": "example.org",
+            "platform": "ipfs",
+            "mode": "apex",
+            "ipns_name": "k51example",
+        })
+        .to_string();
+        let response = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/domain/plan",
+                &request_body,
+                Some("127.0.0.1"),
+                Some("http://127.0.0.1"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(response.status, 200, "{}", body(&response));
+        let text = body(&response);
+        assert!(text.contains("\"review_token\""));
+        assert!(text.contains("_dnslink.example.org"));
+        assert!(text.contains("dnslink=/ipns/k51example"));
+    }
+
+    #[test]
+    fn studio_domain_button_recovers_published_checkpoint_context() {
+        assert!(STUDIO_JS.contains("publishedByName: new Map()"));
+        assert!(STUDIO_JS.contains("cvLoadPublishCheckpoints"));
+        assert!(STUDIO_JS.contains("/api/site/checkpoints"));
+        assert!(STUDIO_JS.contains("cvInferPublishPlatform"));
+        assert!(STUDIO_JS.contains("needs_publish: true"));
+        assert!(STUDIO_JS.contains("domainAfterPublish"));
+        assert!(STUDIO_JS.contains("Concierge will continue into domain setup"));
+        assert!(STUDIO_JS.contains("Use Connect domain to serve your custom domain"));
+        assert!(STUDIO_JS.contains("default host; use Connect domain for your custom domain"));
+        assert!(STUDIO_JS.contains("const defaultProvider = (context.platform === \"cloudflare\""));
+        assert!(STUDIO_JS.contains("Could not build domain plan"));
+        assert!(STUDIO_JS.contains("Domain review failed"));
+        assert!(APP_CSS.contains(".domain-card .input { flex: 0 0 auto; width: 100%; box-sizing: border-box; }"));
+        assert!(STUDIO_JS.contains("byId(\"publish-modal\").style.display = \"flex\""));
     }
 
     #[cfg(unix)]
@@ -1930,6 +2186,7 @@ mod tests {
     #[test]
     fn the_fence_badges_a_subgraph_for_egress_without_hiding_local_view() {
         let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         let content = mem
             .put_blob(b"hidden-body-value", "text/plain")
             .expect("put blob");
@@ -1988,6 +2245,7 @@ mod tests {
     #[test]
     fn gui_publishes_clear_and_locked_exact_reviewed_plans() {
         let (dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         mem.set_password("pw").expect("password");
         let options = options_with_csrf("tok");
         let local = Some("127.0.0.1");
@@ -2211,8 +2469,1138 @@ mod tests {
     }
 
     #[test]
+    fn homestead_engine_assets_are_served_locally() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+
+        // The heavy engines are never loaded by the shell up front.
+        assert!(!INDEX_HTML.contains(r#"<script src="/engines/phaser.min.js"></script>"#));
+        assert!(!INDEX_HTML.contains(r#"<script src="/engines/babylon.js"></script>"#));
+        // The retired procedural-world scripts are gone (replaced by the sandboxed-iframe land).
+        assert!(!INDEX_HTML.contains("/homestead-host.js"));
+        assert!(!INDEX_HTML.contains("/homestead.js"));
+
+        // Both engines (and the Babylon character controller) are served from local
+        // assets — the zero-install promise; each is non-trivial in size.
+        for path in [
+            "/engines/phaser.min.js",
+            "/engines/babylon.js",
+            "/engines/CharacterController.js",
+        ] {
+            let res = handle_with_options(&mem, &options, path, "");
+            assert_eq!(res.status, 200, "{path} should be served");
+            assert!(res.body.len() > 1000, "{path} should be a real asset");
+        }
+    }
+
+    #[test]
+    fn homestead_renders_the_default_land_in_a_sandboxed_iframe() {
+        // The Homestead tab no longer boots a main-page Phaser world (it crashed under the
+        // shell's farbled canvas). It renders the default *land* — a pinned, self-contained
+        // HTML site — through the proven canvas-preview iframe, and bridges the node to it.
+
+        // The retired main-page mount is gone.
+        assert!(!APP_JS.contains("Homestead.boot"));
+        assert!(!APP_JS.contains("HomesteadHost"));
+
+        // The tab + viewport exist, and the iframe land path is wired.
+        assert!(INDEX_HTML.contains("data-view=\"homestead\""));
+        assert!(INDEX_HTML.contains("id=\"homestead-viewport\""));
+        assert!(APP_JS.contains("HomesteadLand"));
+        assert!(APP_JS.contains("/api/homestead/lands"));
+        assert!(APP_JS.contains("/canvas-preview/"));
+        // Viewing a land must not hijack Studio's active project.
+        assert!(APP_JS.contains("peek: true"));
+
+        // The capability bridge (2a transport + 2b fs.*) is present, source-pinned, default-deny.
+        assert!(APP_JS.contains("rpc-reply"));
+        assert!(APP_JS.contains("e.source !== frame.contentWindow"));
+        assert!(APP_JS.contains("fs.read") && APP_JS.contains("fs.write") && APP_JS.contains("fs.list"));
+        assert!(APP_JS.contains("not granted")); // default-deny for ungranted verbs
+        // The Phase 1 event feed is folded into the bridge as {concierge:"event"}.
+        assert!(APP_JS.contains("/api/homestead/events?since="));
+        assert!(APP_JS.contains("/api/homestead/residents"));
+        assert!(APP_JS.contains("concierge: \"event\""));
+    }
+
+    #[test]
+    fn homestead_phase3_objects_drive_real_routes() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+        std::fs::write(workspace.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let forge = |body: &str| {
+            post(
+                "/api/homestead/forge",
+                body,
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            )
+        };
+
+        with_workspace_env(workspace.path(), || {
+            // Chests: browse the real workspace tree, fenced to the configured workspace.
+            let listing = body(&handle_with_options(
+                &mem,
+                &options,
+                "/api/homestead/workspace",
+                "",
+            ));
+            let parsed: serde_json::Value = serde_json::from_str(&listing).unwrap();
+            let workspace_root = std::fs::canonicalize(workspace.path())
+                .unwrap()
+                .display()
+                .to_string();
+            assert_eq!(parsed["root"].as_str(), Some(workspace_root.as_str()));
+            assert!(
+                parsed["entries"].to_string().contains("Cargo.toml"),
+                "workspace listing should include real repo files: {listing}"
+            );
+            assert!(
+                parsed["entries"].to_string().contains("\"src\""),
+                "workspace listing should include real folders: {listing}"
+            );
+            assert_eq!(
+                handle_with_options(&mem, &options, "/api/homestead/workspace", "path=..").status,
+                400
+            );
+
+            // Anvil: the allowlist is the security boundary — arbitrary commands are rejected.
+            assert_eq!(
+                route_request(
+                    &mem,
+                    &options,
+                    &forge("{\"name\":\"resident-1\",\"task\":\"rm -rf /\"}")
+                )
+                .status,
+                400
+            );
+            // A resident name that could escape the residents dir is rejected.
+            assert_eq!(
+                route_request(
+                    &mem,
+                    &options,
+                    &forge("{\"name\":\"../etc\",\"task\":\"check\"}")
+                )
+                .status,
+                400
+            );
+            // A valid allowlisted task is queued with the workspace the resident must run in.
+            let ok = route_request(
+                &mem,
+                &options,
+                &forge("{\"name\":\"resident-1\",\"task\":\"check\"}"),
+            );
+            assert_eq!(ok.status, 200);
+            assert!(body(&ok).contains("\"id\""));
+            let cmd_path = mem.store_dir().unwrap().join("residents/resident-1.cmd");
+            let cmd: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(cmd_path).unwrap()).unwrap();
+            assert_eq!(cmd["task"].as_str(), Some("check"));
+            assert_eq!(cmd["workspace"].as_str(), Some(workspace_root.as_str()));
+
+            // The result route is name-validated and returns JSON (empty until a result exists).
+            let res = handle_with_options(&mem, &options, "/api/homestead/forge", "name=resident-1");
+            assert_eq!(res.status, 200);
+        });
+    }
+
+    #[test]
+    fn homestead_desk_routes_hand_a_resident_a_task() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        let desk = |body: &str| {
+            post(
+                "/api/homestead/desk",
+                body,
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            )
+        };
+
+        // Name, task, and mode are validated.
+        assert_eq!(
+            route_request(
+                &mem,
+                &options,
+                &desk("{\"name\":\"../etc\",\"task\":\"hi\"}")
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            route_request(
+                &mem,
+                &options,
+                &desk("{\"name\":\"coder\",\"task\":\"   \"}")
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            route_request(
+                &mem,
+                &options,
+                &desk("{\"name\":\"coder\",\"task\":\"hi\",\"mode\":\"fly\"}")
+            )
+            .status,
+            400
+        );
+
+        // A task lands in the resident's desk inbox with an id and a normalized mode.
+        let ok = route_request(
+            &mem,
+            &options,
+            &desk("{\"name\":\"coder\",\"task\":\"Walk east.\",\"mode\":\" World \"}"),
+        );
+        assert_eq!(ok.status, 200);
+        let reply: serde_json::Value = serde_json::from_str(&body(&ok)).unwrap();
+        let id = reply["id"].as_str().unwrap().to_string();
+        let inbox = mem.store_dir().unwrap().join("residents/coder.agent");
+        let queued: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&inbox).unwrap()).unwrap();
+        assert_eq!(queued["id"].as_str(), Some(id.as_str()));
+        assert_eq!(queued["task"].as_str(), Some("Walk east."));
+        assert_eq!(queued["mode"].as_str(), Some("world"));
+
+        // The desk view reports the task as pending until the resident acks it…
+        let view = handle_with_options(&mem, &options, "/api/homestead/desk", "name=coder");
+        assert_eq!(view.status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body(&view)).unwrap();
+        assert_eq!(parsed["pending"], true);
+        assert!(parsed["result"].is_null());
+        assert!(parsed["status"].is_null());
+
+        // …and surfaces the resident's answer (and its status) once written.
+        std::fs::remove_file(&inbox).unwrap();
+        let residents = mem.store_dir().unwrap().join("residents");
+        std::fs::write(
+            residents.join("coder.agentresult"),
+            format!(
+                "{{\"id\":\"{id}\",\"ok\":true,\"mode\":\"world\",\"output\":\"ok\",\
+                 \"action\":{{\"role\":\"builder\",\"gx\":23,\"gy\":10}}}}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            residents.join("coder.json"),
+            format!(
+                "{{\"name\":\"coder\",\"state\":\"idle\",\"ts\":{}}}",
+                now_unix()
+            ),
+        )
+        .unwrap();
+        let view = handle_with_options(&mem, &options, "/api/homestead/desk", "name=coder");
+        let parsed: serde_json::Value = serde_json::from_str(&body(&view)).unwrap();
+        assert_eq!(parsed["pending"], false);
+        assert_eq!(parsed["result"]["id"].as_str(), Some(id.as_str()));
+        assert_eq!(parsed["result"]["action"]["gx"], 23);
+        assert_eq!(parsed["status"]["online"], true);
+        assert_eq!(
+            handle_with_options(&mem, &options, "/api/homestead/desk", "name=../x").status,
+            400
+        );
+
+        // The chat window is its own page, and the Brain tab opens it.
+        let page = handle_with_options(&mem, &options, "/desk", "name=coder");
+        assert_eq!(page.status, 200);
+        assert!(body(&page).contains("/api/homestead/desk"));
+        assert!(INDEX_HTML.contains("brain-residents"));
+        assert!(APP_JS.contains("/desk?name="));
+    }
+
+    #[test]
+    fn homestead_phase4_land_manifest_is_built_and_signed() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+
+        // A valid engine-neutral core is built into a signed concierge-land.json.
+        let ok = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/build",
+                "{\"name\":\"My Homestead\",\"coordinates\":{\"x\":1,\"y\":2},\"renderer\":\"phaser2d\",\"render\":{\"phaser2d\":{\"tilemap\":\"a.json\"}}}",
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(ok.status, 200);
+        let json = body(&ok);
+        assert!(json.contains("\"signature\""));
+        assert!(json.contains("\"signer\""));
+        assert!(json.contains("\"renderer\""));
+
+        // A core missing required fields (no renderer) is rejected before signing.
+        let bad = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/build",
+                "{\"name\":\"x\"}",
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(bad.status, 400);
+
+        let bad_render = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/build",
+                "{\"name\":\"My Homestead\",\"coordinates\":{\"x\":1,\"y\":2},\"renderer\":\"phaser2d\",\"render\":{\"babylon3d\":{\"scene\":\"office.glb\"}}}",
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(bad_render.status, 400);
+    }
+
+    #[test]
+    fn homestead_phase4_publish_as_land_reuses_the_gated_publish() {
+        // Studio's "Publish as Land": build + sign the manifest, stamp concierge-land.json
+        // into the open project, then reuse the existing consent-gated IPFS publish — no new
+        // crypto or publish path.
+        assert!(STUDIO_JS.contains("cvPublishAsLand"));
+        assert!(STUDIO_JS.contains("/api/homestead/land/build"));
+        assert!(STUDIO_JS.contains("cvLandRenderBlock"));
+        assert!(STUDIO_JS.contains("concierge-land.json"));
+        assert!(STUDIO_JS.contains("/api/canvas/write"));
+        assert!(STUDIO_JS.contains("cvPublish(\"ipfs\")"));
+        assert!(STUDIO_JS.contains("/api/homestead/land/private-plan"));
+        assert!(STUDIO_JS.contains("/api/homestead/land/private-publish"));
+        assert!(INDEX_HTML.contains("cv-pub-land"));
+        assert!(INDEX_HTML.contains("public IPFS or private encrypted swarm"));
+    }
+
+    #[test]
+    fn homestead_phase4_private_land_review_requires_signed_manifest_and_ack() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        let folder = canvas_project(&mem, "private-land");
+        std::fs::write(folder.join("index.html"), "<h1>land</h1>").expect("index");
+
+        let bad_name = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/private-plan",
+                &serde_json::json!({"name":"../private-land","folder":folder}).to_string(),
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(bad_name.status, 400);
+
+        let missing_manifest = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/private-plan",
+                &serde_json::json!({"name":"private-land","folder":folder}).to_string(),
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(missing_manifest.status, 400);
+
+        let manifest_response = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/build",
+                "{\"name\":\"private-land\",\"coordinates\":{\"x\":0,\"y\":0},\"renderer\":\"phaser2d\",\"render\":{\"phaser2d\":{\"entry\":\"index.html\"}}}",
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(manifest_response.status, 200);
+        std::fs::write(folder.join("concierge-land.json"), body(&manifest_response))
+            .expect("manifest");
+
+        let plan_response = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/private-plan",
+                &serde_json::json!({"name":"private-land","folder":folder}).to_string(),
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(plan_response.status, 200);
+        let plan: serde_json::Value = serde_json::from_str(&body(&plan_response)).unwrap();
+        assert_eq!(plan["plan"]["platform"], "private");
+        assert!(plan["plan"]["manifest"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["rel"] == "concierge-land.json"));
+        let review_token = plan["review_token"].as_str().unwrap();
+
+        let no_ack = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/homestead/land/private-publish",
+                &serde_json::json!({
+                    "review_token": review_token,
+                    "password": "pw"
+                })
+                .to_string(),
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(no_ack.status, 400);
+    }
+
+    #[test]
+    fn homestead_phase5_portal_handshake_routes_gate_private_doors() {
+        let (_dir, mem) = store();
+        mem.set_password("pw").expect("password");
+        let options = options_with_csrf("tok");
+        let portal = |path: &str, payload: serde_json::Value| {
+            route_request(
+                &mem,
+                &options,
+                &post(
+                    path,
+                    &payload.to_string(),
+                    Some("127.0.0.1:4173"),
+                    Some("http://127.0.0.1:4173"),
+                    Some("tok"),
+                ),
+            )
+        };
+
+        // A public door opens immediately, no capability required.
+        let public = portal(
+            "/api/homestead/portal/unlock",
+            serde_json::json!({ "target": "ipns://k51qzi5u" }),
+        );
+        assert_eq!(public.status, 200);
+        let public: serde_json::Value = serde_json::from_str(&body(&public)).unwrap();
+        assert_eq!(public["state"], "open");
+        assert_eq!(public["public"], true);
+
+        // A private door with no ciphertext root is a malformed request.
+        let empty = portal(
+            "/api/homestead/portal/unlock",
+            serde_json::json!({ "target": "private:", "password": "pw" }),
+        );
+        assert_eq!(empty.status, 400);
+
+        // A private door we hold no capability for stays LOCKED (no error leak).
+        let locked = portal(
+            "/api/homestead/portal/unlock",
+            serde_json::json!({ "target": "private:bafyNoSuchRoot", "password": "pw" }),
+        );
+        assert_eq!(locked.status, 200);
+        let locked: serde_json::Value = serde_json::from_str(&body(&locked)).unwrap();
+        assert_eq!(locked["state"], "locked");
+
+        // A visitor presenting a well-formed but bogus bearer key is turned away.
+        let guest = portal(
+            "/api/homestead/portal/guest-open",
+            serde_json::json!({
+                "target": "private:bafyNoSuchRoot",
+                "capability": { "ciphertext_root": "bafyNoSuchRoot", "read_key": vec![0u8; 32] }
+            }),
+        );
+        assert_eq!(guest.status, 200);
+        let guest: serde_json::Value = serde_json::from_str(&body(&guest)).unwrap();
+        assert_eq!(guest["state"], "locked");
+
+        // A malformed capability is a bad request, not a silent lock.
+        let malformed = portal(
+            "/api/homestead/portal/guest-open",
+            serde_json::json!({
+                "target": "private:bafyNoSuchRoot",
+                "capability": { "ciphertext_root": "x" }
+            }),
+        );
+        assert_eq!(malformed.status, 400);
+
+        // Issue and revoke require a private door and surface auth/lookup failures.
+        let issue_public = portal(
+            "/api/homestead/portal/issue",
+            serde_json::json!({ "target": "ipns://k51qzi5u", "password": "pw" }),
+        );
+        assert_eq!(issue_public.status, 400);
+        let revoke_unknown = portal(
+            "/api/homestead/portal/revoke",
+            serde_json::json!({ "target": "private:bafyNoSuchRoot", "password": "pw" }),
+        );
+        assert!(revoke_unknown.status >= 400);
+
+        let package = serde_json::json!({
+            "type": "concierge-private-land-package",
+            "version": 1,
+            "name": "phase5-private-land",
+            "destination": "private://homestead/phase5-private-land",
+            "manifest_digest": "test-digest",
+            "total_bytes": 2,
+            "manifest": [],
+            "files": [{
+                "path": "concierge-land.json",
+                "content_type": "application/json",
+                "sha256": "test-sha256",
+                "bytes_base64": "e30="
+            }]
+        });
+        let package_bytes = serde_json::to_vec_pretty(&package).unwrap();
+        let package_root = mem
+            .put_node(&Node {
+                kind: "blob".to_string(),
+                fields_json: serde_json::json!({
+                    "bytes": package_bytes
+                        .iter()
+                        .copied()
+                        .map(serde_json::Value::from)
+                        .collect::<Vec<_>>(),
+                    "media_type": "application/vnd.concierge.land-package+json"
+                })
+                .to_string(),
+            })
+            .unwrap();
+        mem.bind("phase5-private-land", &package_root).unwrap();
+        let private_plan = mem
+            .build_encrypt_and_share_plan(
+                "phase5-private-land",
+                "homestead:phase5",
+                &["agent-visitor".to_string()],
+            )
+            .unwrap();
+        mem.create_encrypt_and_share_private_grant(&private_plan, "pw")
+            .unwrap();
+        let private_share = mem.convert_and_share_private(&private_plan, "pw").unwrap();
+        let old_root = private_share.conversion.ciphertext_root;
+        let old_target = format!("private:{old_root}");
+
+        // Owner traversal unseals the real private-land package, including its
+        // signed concierge-land.json payload, not just a plaintext root.
+        let owner_open = portal(
+            "/api/homestead/portal/unlock",
+            serde_json::json!({ "target": &old_target, "password": "pw" }),
+        );
+        assert_eq!(owner_open.status, 200, "{}", body(&owner_open));
+        let owner_open: serde_json::Value = serde_json::from_str(&body(&owner_open)).unwrap();
+        assert_eq!(owner_open["state"], "open");
+        assert_eq!(owner_open["ciphertext_root"].as_str(), Some(old_root.as_str()));
+        assert_eq!(owner_open["land"]["type"], "concierge-private-land-package");
+        assert_eq!(owner_open["land"]["name"], "phase5-private-land");
+        assert!(owner_open["land"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "concierge-land.json"
+                && file["bytes_base64"].as_str().is_some()));
+
+        // Owner approval issues a bearer, and a visitor can enter the current door
+        // with that bearer and no owner password.
+        let issued = portal(
+            "/api/homestead/portal/issue",
+            serde_json::json!({ "target": &old_target, "password": "pw" }),
+        );
+        assert_eq!(issued.status, 200, "{}", body(&issued));
+        let issued: serde_json::Value = serde_json::from_str(&body(&issued)).unwrap();
+        assert_eq!(issued["state"], "approved");
+        assert_eq!(issued["ciphertext_root"].as_str(), Some(old_root.as_str()));
+        let old_bearer = issued["capability"].clone();
+
+        let visitor_open = portal(
+            "/api/homestead/portal/guest-open",
+            serde_json::json!({ "target": &old_target, "capability": old_bearer.clone() }),
+        );
+        assert_eq!(visitor_open.status, 200, "{}", body(&visitor_open));
+        let visitor_open: serde_json::Value = serde_json::from_str(&body(&visitor_open)).unwrap();
+        assert_eq!(visitor_open["state"], "open");
+        assert_eq!(
+            visitor_open["ciphertext_root"].as_str(),
+            Some(old_root.as_str())
+        );
+        assert_eq!(visitor_open["land"]["name"], "phase5-private-land");
+
+        let revoked = portal(
+            "/api/homestead/portal/revoke",
+            serde_json::json!({ "target": &old_target, "password": "pw" }),
+        );
+        assert_eq!(revoked.status, 200, "{}", body(&revoked));
+        let revoked: serde_json::Value = serde_json::from_str(&body(&revoked)).unwrap();
+        assert_eq!(revoked["state"], "relocked");
+        let new_root = revoked["new_root"].as_str().unwrap().to_string();
+        let new_target = format!("private:{new_root}");
+
+        // Revoke makes the old door root stale at the portal boundary. The old
+        // bearer can still satisfy the core honest-limit behavior for already-held
+        // ciphertext, but it cannot pass through a Homestead door anymore.
+        let old_target_after_revoke = portal(
+            "/api/homestead/portal/guest-open",
+            serde_json::json!({ "target": &old_target, "capability": old_bearer.clone() }),
+        );
+        assert_eq!(old_target_after_revoke.status, 200);
+        let old_target_after_revoke: serde_json::Value =
+            serde_json::from_str(&body(&old_target_after_revoke)).unwrap();
+        assert_eq!(old_target_after_revoke["state"], "locked");
+
+        let new_target_old_bearer = portal(
+            "/api/homestead/portal/guest-open",
+            serde_json::json!({ "target": &new_target, "capability": old_bearer }),
+        );
+        assert_eq!(new_target_old_bearer.status, 200);
+        let new_target_old_bearer: serde_json::Value =
+            serde_json::from_str(&body(&new_target_old_bearer)).unwrap();
+        assert_eq!(new_target_old_bearer["state"], "locked");
+
+        // A reload still has the signed manifest's old target. The portal resolves
+        // that stale root to the latest current root locally, so the owner can still
+        // enter and approve without mutating the signed concierge-land.json.
+        let stale_owner_open = portal(
+            "/api/homestead/portal/unlock",
+            serde_json::json!({ "target": &old_target, "password": "pw" }),
+        );
+        assert_eq!(stale_owner_open.status, 200, "{}", body(&stale_owner_open));
+        let stale_owner_open: serde_json::Value =
+            serde_json::from_str(&body(&stale_owner_open)).unwrap();
+        assert_eq!(stale_owner_open["state"], "open");
+        assert_eq!(
+            stale_owner_open["ciphertext_root"].as_str(),
+            Some(new_root.as_str())
+        );
+
+        // The rotated door can be approved again through the stale signed target,
+        // proving revoke re-locked rather than destroying the private land.
+        let reissued = portal(
+            "/api/homestead/portal/issue",
+            serde_json::json!({ "target": &old_target, "password": "pw" }),
+        );
+        assert_eq!(reissued.status, 200, "{}", body(&reissued));
+        let reissued: serde_json::Value = serde_json::from_str(&body(&reissued)).unwrap();
+        assert_eq!(reissued["state"], "approved");
+        assert_eq!(reissued["ciphertext_root"].as_str(), Some(new_root.as_str()));
+        let reopened = portal(
+            "/api/homestead/portal/guest-open",
+            serde_json::json!({ "target": &old_target, "capability": reissued["capability"].clone() }),
+        );
+        assert_eq!(reopened.status, 200, "{}", body(&reopened));
+        let reopened: serde_json::Value = serde_json::from_str(&body(&reopened)).unwrap();
+        assert_eq!(reopened["state"], "open");
+        assert_eq!(reopened["ciphertext_root"].as_str(), Some(new_root.as_str()));
+    }
+
+    #[test]
+    fn homestead_phase6_atlas_maps_lands_anonymous_by_default() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+
+        // Default: anonymous switch off; no lands stamped yet.
+        let empty = handle_with_options(&mem, &options, "/api/atlas", "");
+        assert_eq!(empty.status, 200);
+        let empty: serde_json::Value = serde_json::from_str(&body(&empty)).unwrap();
+        assert_eq!(empty["geo_opt_in"], false);
+
+        // Stamp two signed lands (2D + 3D) as Studio projects carrying concierge-land.json.
+        let alpha = canvas_project(&mem, "alpha");
+        std::fs::write(
+            alpha.join("concierge-land.json"),
+            signed_land_json(&mem, &options, "tok", "Alpha", "phaser2d"),
+        )
+        .unwrap();
+        let beta = canvas_project(&mem, "beta");
+        std::fs::write(
+            beta.join("concierge-land.json"),
+            signed_land_json(&mem, &options, "tok", "Beta", "babylon3d"),
+        )
+        .unwrap();
+        let forged = canvas_project(&mem, "forged");
+        std::fs::write(
+            forged.join("concierge-land.json"),
+            r#"{"name":"Forged","coordinates":{"x":0,"y":0},"renderer":"phaser2d","portals":[],"residents":[]}"#,
+        )
+        .unwrap();
+
+        let atlas = handle_with_options(&mem, &options, "/api/atlas", "");
+        assert_eq!(atlas.status, 200);
+        let atlas: serde_json::Value = serde_json::from_str(&body(&atlas)).unwrap();
+        let islands = atlas["islands"].as_array().unwrap();
+        assert_eq!(islands.len(), 2);
+        // Engine-neutral: a 2D and a 3D land both map.
+        assert!(islands
+            .iter()
+            .any(|i| i["name"] == "Alpha" && i["renderer"] == "phaser2d"));
+        assert!(islands
+            .iter()
+            .any(|i| i["name"] == "Beta" && i["renderer"] == "babylon3d"));
+        assert!(
+            !islands.iter().any(|i| i["name"] == "Forged"),
+            "unsigned land manifests must not enter the Atlas"
+        );
+        let alpha_island = islands.iter().find(|i| i["name"] == "Alpha").unwrap();
+        assert!(alpha_island["is_self"].as_bool().unwrap());
+        assert!(alpha_island["signer"].as_str().is_some());
+        assert!(alpha_island["signature"].as_str().is_some());
+        // Auto-portal links the owner's own spaces.
+        assert!(alpha_island["portals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["target"] == "land:Beta"));
+
+        // Flip the Anonymity Switch on; it persists across reads.
+        let on = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/atlas/anonymity",
+                r#"{"geo_opt_in":true}"#,
+                Some("127.0.0.1:4173"),
+                Some("http://127.0.0.1:4173"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(on.status, 200);
+        let after: serde_json::Value =
+            serde_json::from_str(&body(&handle_with_options(&mem, &options, "/api/atlas", "")))
+                .unwrap();
+        assert_eq!(after["geo_opt_in"], true);
+
+        // The Atlas view is wired.
+        assert!(INDEX_HTML.contains("data-view=\"atlas\""));
+        assert!(APP_JS.contains("/api/atlas"));
+    }
+
+    #[test]
+    fn homestead_phase7_multiple_residents_render_independently() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        let residents = mem.store_dir().unwrap().join("residents");
+        std::fs::create_dir_all(&residents).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // A busy resident + a stale one (as if it crashed or the node can't host it).
+        std::fs::write(
+            residents.join("coder.json"),
+            serde_json::json!({
+                "schema": 1, "role": "concierge-resident", "city_role": "coder",
+                "name": "coder", "pid": 101, "state": "working", "tick": 3, "ts": now,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            residents.join("clerk.json"),
+            serde_json::json!({
+                "schema": 1, "role": "concierge-resident", "city_role": "clerk",
+                "name": "clerk", "pid": 102, "state": "idle", "tick": 9,
+                "ts": now.saturating_sub(100),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let res = handle_with_options(&mem, &options, "/api/homestead/residents", "");
+        assert_eq!(res.status, 200);
+        let payload: serde_json::Value = serde_json::from_str(&body(&res)).unwrap();
+        let list = payload["residents"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "every resident appears, independently");
+
+        let coder = list.iter().find(|r| r["name"] == "coder").unwrap();
+        let clerk = list.iter().find(|r| r["name"] == "clerk").unwrap();
+        // city_role passes through so the world can map each to its sprite.
+        assert_eq!(coder["city_role"], "coder");
+        assert_eq!(coder["online"], true);
+        assert_eq!(coder["state"], "working");
+        // A stale resident is simply offline — its neighbours and the world keep running.
+        assert_eq!(clerk["city_role"], "clerk");
+        assert_eq!(clerk["online"], false);
+    }
+
+    // Write the pin registry (sites.json) the lands endpoint reads. Each tuple is
+    // (folder/dir, ipns, last_cid, published_at); a None CID means "not pinned" (a draft).
+    fn write_sites(mem: &MemCli, rows: &[(&str, &str, Option<&str>, i64)]) {
+        let mut sites = serde_json::Map::new();
+        for (dir, ipns, cid, ts) in rows {
+            sites.insert(
+                (*dir).to_string(),
+                serde_json::json!({
+                    "name": dir, "ipns": ipns, "dir": dir,
+                    "last_cid": cid, "published_at": ts,
+                }),
+            );
+        }
+        std::fs::write(
+            mem.store_dir().unwrap().join("sites.json"),
+            serde_json::json!({ "sites": sites }).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn land_project(mem: &MemCli, name: &str) -> std::path::PathBuf {
+        let p = canvas_project(mem, name);
+        std::fs::write(p.join("index.html"), "<h1>land</h1>").unwrap();
+        p
+    }
+
+    #[test]
+    fn homestead_lands_lists_only_pinned_projects_under_the_canvas_root() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+
+        for name in ["alpha", "beta", "draft"] {
+            land_project(&mem, name);
+        }
+        // alpha carries the optional homestead manifest (name + renderer surface through).
+        std::fs::write(
+            mem.store_dir().unwrap().join("canvas/alpha/concierge-land.json"),
+            r#"{"name":"Alpha Land","renderer":"babylon3d"}"#,
+        )
+        .unwrap();
+
+        // A pinned record pointing OUTSIDE the canvas root must never become a land.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("index.html"), "<h1>x</h1>").unwrap();
+        let outside_dir = outside.path().to_string_lossy().to_string();
+        write_sites(
+            &mem,
+            &[
+                ("alpha", "k51alpha", Some("bafyalpha"), 100),
+                ("beta", "k51beta", Some("bafybeta"), 200),
+                ("draft", "k51draft", None, 0),
+                (&outside_dir, "k51else", Some("bafyelse"), 300),
+            ],
+        );
+
+        let resp: serde_json::Value = serde_json::from_str(&body(&handle_with_options(
+            &mem,
+            &options,
+            "/api/homestead/lands",
+            "",
+        )))
+        .unwrap();
+        let lands = resp["lands"].as_array().unwrap();
+        // Only the two pinned, in-canvas, index-bearing projects are lands.
+        assert_eq!(lands.len(), 2, "{resp}");
+        let names: Vec<&str> = lands
+            .iter()
+            .filter_map(|l| l["folder_name"].as_str())
+            .collect();
+        assert!(names.contains(&"alpha") && names.contains(&"beta"));
+        assert!(!names.contains(&"draft"), "unpinned drafts are not lands");
+        // The manifest layer surfaces on alpha; beta has no manifest.
+        let alpha = lands.iter().find(|l| l["folder_name"] == "alpha").unwrap();
+        assert_eq!(alpha["name"], "Alpha Land");
+        assert_eq!(alpha["renderer"], "babylon3d");
+        assert_eq!(alpha["has_manifest"], true);
+        let beta = lands.iter().find(|l| l["folder_name"] == "beta").unwrap();
+        assert_eq!(beta["has_manifest"], false);
+        assert!(beta["renderer"].is_null());
+        // No pointer set → default is the most-recently-pinned (beta, published_at 200).
+        assert_eq!(resp["default"], "beta");
+        assert_eq!(beta["is_default"], true);
+    }
+
+    #[test]
+    fn homestead_default_land_pointer_overrides_newest_and_is_settable() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        for name in ["older", "newer"] {
+            land_project(&mem, name);
+        }
+        write_sites(
+            &mem,
+            &[
+                ("older", "k1", Some("c1"), 100),
+                ("newer", "k2", Some("c2"), 200),
+            ],
+        );
+        let lands = |mem: &MemCli| -> serde_json::Value {
+            serde_json::from_str(&body(&handle_with_options(
+                mem,
+                &options,
+                "/api/homestead/lands",
+                "",
+            )))
+            .unwrap()
+        };
+        let set_default = |mem: &MemCli, name: &str| {
+            route_request(
+                mem,
+                &options,
+                &post(
+                    "/api/homestead/default-land",
+                    &serde_json::json!({ "folder_name": name }).to_string(),
+                    Some("127.0.0.1:4173"),
+                    Some("http://127.0.0.1:4173"),
+                    Some("tok"),
+                ),
+            )
+        };
+
+        // No pointer → newest (newer) is the default.
+        assert_eq!(lands(&mem)["default"], "newer");
+
+        // The Homestead's own pointer (decoupled from Studio's .active) wins over newest.
+        let canvas_root = mem.store_dir().unwrap().join("canvas");
+        assert_eq!(set_default(&mem, "older").status, 200);
+        assert_eq!(
+            std::fs::read_to_string(canvas_root.join(".homestead-land")).unwrap(),
+            "older"
+        );
+        assert_eq!(lands(&mem)["default"], "older");
+
+        // Traversal + unknown land are refused; the pointer is left intact.
+        assert_eq!(set_default(&mem, "../etc").status, 400);
+        assert_eq!(set_default(&mem, "ghost").status, 400);
+        assert_eq!(
+            std::fs::read_to_string(canvas_root.join(".homestead-land")).unwrap(),
+            "older"
+        );
+    }
+
+    #[test]
+    fn canvas_open_peek_does_not_claim_the_active_project() {
+        let (_dir, mem) = store();
+        let options = GuiOptions::default();
+        let site = land_project(&mem, "peeked");
+        let folder = site.to_string_lossy().to_string();
+        let active = mem.store_dir().unwrap().join("canvas/.active");
+
+        // Peek registers the preview but must leave Studio's active project untouched.
+        let r = mutation_canvas_open(
+            &mem,
+            &options,
+            &serde_json::json!({ "folder": folder, "peek": true }).to_string(),
+        );
+        assert_eq!(r.status, 200);
+        assert!(!active.exists(), "peek must not claim the active project");
+
+        // A real open (no peek) claims it, as Studio expects.
+        let r = mutation_canvas_open(
+            &mem,
+            &options,
+            &serde_json::json!({ "folder": folder }).to_string(),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), "peeked");
+    }
+
+    #[test]
+    fn canvas_write_rejects_paths_escaping_the_land_folder() {
+        // The bridge's fs.write forwards a relative path under the token's folder; the server
+        // path-guard is what actually confines it. Traversal must be refused.
+        let (_dir, mem) = store();
+        let options = GuiOptions::default();
+        let site = land_project(&mem, "guarded");
+        let open = body(&mutation_canvas_open(
+            &mem,
+            &options,
+            &serde_json::json!({ "folder": site.to_string_lossy() }).to_string(),
+        ));
+        let token = serde_json::from_str::<serde_json::Value>(&open).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for bad in ["../escape.txt", "../../escape.txt", "sub/../../escape.txt"] {
+            let w = mutation_canvas_write(
+                &mem,
+                &options,
+                &serde_json::json!({ "token": token, "path": bad, "content": "x" }).to_string(),
+            );
+            assert!(w.status >= 400, "{bad} must be rejected, got {}", w.status);
+        }
+        // A legitimate relative write still works, inside the folder.
+        let ok = mutation_canvas_write(
+            &mem,
+            &options,
+            &serde_json::json!({ "token": token, "path": "notes.txt", "content": "hi" }).to_string(),
+        );
+        assert_eq!(ok.status, 200);
+        assert!(site.join("notes.txt").is_file());
+        // Nothing escaped the canvas root.
+        assert!(!mem.store_dir().unwrap().join("canvas/escape.txt").exists());
+        assert!(!mem.store_dir().unwrap().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn homestead_phase1_ingested_jsonl_events_reach_the_resident_feed() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        let content = [
+            serde_json::json!({
+                "host_id": "phase1-test",
+                "session_id": "s1",
+                "ts": "2026-06-21T12:00:00Z",
+                "type": "tool_call_started",
+                "tool": "compile",
+                "args_json": "{\"cmd\":\"cargo check\"}"
+            })
+            .to_string(),
+            serde_json::json!({
+                "host_id": "phase1-test",
+                "session_id": "s1",
+                "ts": "2026-06-21T12:00:01Z",
+                "type": "model_response",
+                "text": "I checked the project."
+            })
+            .to_string(),
+            serde_json::json!({
+                "host_id": "phase1-test",
+                "session_id": "s1",
+                "ts": "2026-06-21T12:00:02Z",
+                "type": "tool_call_finished",
+                "tool": "compile",
+                "ok": true,
+                "result_json": "{\"status\":0}"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let request_body = serde_json::json!({ "content": content }).to_string();
+
+        let ingest = route_request(
+            &mem,
+            &options,
+            &post(
+                "/api/ingest",
+                &request_body,
+                Some("127.0.0.1"),
+                Some("http://127.0.0.1"),
+                Some("tok"),
+            ),
+        );
+        assert_eq!(ingest.status, 200);
+
+        let feed = body(&handle_with_options(
+            &mem,
+            &options,
+            "/api/homestead/events",
+            "",
+        ));
+        let parsed: serde_json::Value = serde_json::from_str(&feed).unwrap();
+        let events = parsed["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3, "resident feed should mirror live JSONL events: {feed}");
+        assert_eq!(events[0]["type"], "tool_call_started");
+        assert_eq!(events[0]["tool"], "compile");
+        assert_eq!(events[1]["type"], "model_response");
+        assert_eq!(events[1]["text"], "I checked the project.");
+        assert_eq!(events[2]["type"], "tool_call_finished");
+        assert_eq!(events[2]["ok"], true);
+    }
+
+    #[test]
+    fn homestead_phase2_resident_status_route_reads_supervised_heartbeats() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+        let residents_dir = mem.store_dir().unwrap().join("residents");
+        std::fs::create_dir_all(&residents_dir).unwrap();
+        std::fs::write(
+            residents_dir.join("resident-1.json"),
+            serde_json::json!({
+                "schema": 1,
+                "role": "concierge-resident",
+                "name": "resident-1",
+                "workdir": mem.working_dir().display().to_string(),
+                "pid": 12345,
+                "state": "working",
+                "tick": 9,
+                "ts": now_unix(),
+                "capabilities": {
+                    "local_llm": {
+                        "provider": "ollama",
+                        "endpoint": "http://127.0.0.1:11434",
+                        "reachable": false
+                    },
+                    "background_indexing": {
+                        "owner": "resident",
+                        "state": "ready"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(residents_dir.join("broken.json"), "{").unwrap();
+
+        let body = body(&handle_with_options(
+            &mem,
+            &options,
+            "/api/homestead/residents",
+            "",
+        ));
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let residents = parsed["residents"].as_array().unwrap();
+        assert_eq!(residents.len(), 1, "bad status files are skipped: {body}");
+        assert_eq!(residents[0]["name"], "resident-1");
+        assert_eq!(residents[0]["state"], "working");
+        assert_eq!(residents[0]["online"], true);
+        assert_eq!(residents[0]["capabilities"]["local_llm"]["provider"], "ollama");
+        assert_eq!(
+            residents[0]["capabilities"]["background_indexing"]["owner"],
+            "resident"
+        );
+    }
+
+    #[test]
+    fn homestead_phase0_events_are_structured_and_incremental() {
+        let (_dir, mem) = store();
+        let options = options_with_csrf("tok");
+
+        options.emit_homestead_event(CoreEvent::ToolCallStarted {
+            tool: "phase0_test".to_string(),
+            args_json: Some(serde_json::json!({ "from": "kernel" }).to_string()),
+        });
+        options.emit_homestead_event(CoreEvent::ModelResponse {
+            text: "event channel ready".to_string(),
+        });
+
+        let first = body(&handle_with_options(
+            &mem,
+            &options,
+            "/api/homestead/events",
+            "",
+        ));
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let events = parsed["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "both typed events are returned: {first}");
+        assert_eq!(events[0]["type"], "tool_call_started");
+        assert_eq!(events[0]["tool"], "phase0_test");
+        assert_eq!(events[0]["source"], "kernel");
+        assert_eq!(events[1]["type"], "model_response");
+        assert_eq!(events[1]["text"], "event channel ready");
+
+        let next_seq = parsed["next_seq"].as_u64().unwrap();
+        let empty = body(&handle_with_options(
+            &mem,
+            &options,
+            "/api/homestead/events",
+            &format!("since={next_seq}"),
+        ));
+        let empty_parsed: serde_json::Value = serde_json::from_str(&empty).unwrap();
+        assert_eq!(empty_parsed["events"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
     fn convert_private_is_gated_password_protected_and_surfaces_in_privacy() {
         let (_dir, mem) = store();
+        let _kernel_off = KernelOff::on();
         put_named(&mem, "latest", "secret content");
         let options = options_with_csrf("tok");
         let local = Some("127.0.0.1");

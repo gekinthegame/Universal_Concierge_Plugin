@@ -1,0 +1,35 @@
+name: Windows preview
+on:
+  push:
+    branches: [preview/windows-0.1.4-1]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and test Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build the three executables
+        env:
+          UCP_APP_PUBKEYS_HEX: ${{ vars.UCP_APP_PUBKEYS_HEX }}
+          UCP_RULES_PUBKEYS_HEX: ${{ vars.UCP_RULES_PUBKEYS_HEX }}
+          UCP_RULES_IPNS: ${{ vars.UCP_RULES_IPNS }}
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p concierge-plugin -p concierge-kernel -p concierge-resident
+      - name: Package and smoke test both downloads
+        shell: pwsh
+        run: ./packaging/windows/build-preview.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-preview
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

@@ -6,13 +6,16 @@
 //! first implementation by shelling out to the `mem` CLI (with a seam to link
 //! the Rust crate directly later).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use rand_core::{OsRng, RngCore};
 
 use crate::config::Config;
 use crate::contacts::Contacts;
+use crate::coordination::{AgentMessage, CoordCursors, CoordMessage};
 use crate::dm_outbox::{DmOutbox, OutboundDm};
 use crate::error::{Error, Result};
 use crate::identity::{AgentId, Identity};
@@ -24,14 +27,23 @@ use crate::publishing::{
 use crate::sites::{SiteRecord, Sites};
 use crate::social::SocialBook;
 
+mod coordination_binding;
+mod coordination_mail;
 mod deployment;
+mod domain_binding;
 mod identity_naming;
 mod messaging_binding;
+mod owner_key;
 mod pinning;
 mod publication;
+mod room_walk;
+mod telegram_ingress;
 mod wallet_binding;
 
+pub use coordination_mail::{mail_notice, RoomMail};
+pub use owner_key::{OwnerSigner, MIN_OWNER_PASSPHRASE};
 pub use pinning::{HotPin, PinReceipt, RecordPinReceipt};
+pub use telegram_ingress::{TelegramIngress, TelegramSay, TelegramSend};
 
 const MAX_CONTACT_CARD_BYTES: usize = 128 * 1024;
 const MAX_CONTACT_NAME_BYTES: usize = 128;
@@ -139,6 +151,10 @@ pub enum Record {
 #[derive(Debug, Clone, Default)]
 pub struct GcPolicy {
     pub keep_checkpoints: Option<u32>,
+    /// Remove unreachable records however new they are. Off, a record written in the
+    /// last hour stays, because its writer may be about to name it. For tests only:
+    /// another program on the store can lose what it is writing.
+    pub sweep_fresh: bool,
 }
 
 /// What a `gc` run did.
@@ -232,6 +248,13 @@ pub trait CoreBinding {
     /// hook can re-read a growing session file each turn without reprocessing.
     fn day_contains(&self, date: &str, event_key: &str) -> Result<bool>;
 
+    /// All event keys in `date`'s day HAMT, for a caller about to ask
+    /// [`Self::day_contains`] many times. A key that is missing here may have been
+    /// recorded since, or not be known to this binding: only a hit is an answer.
+    fn day_event_keys(&self, _date: &str) -> Result<std::collections::HashSet<String>> {
+        Ok(std::collections::HashSet::new())
+    }
+
     /// (Re)build the month/year manifest tiers from the bound `day-*` roots:
     /// `store → year → month → day` (Phase A.5, DECISIONS.md 0014.8). The tiers
     /// are derived/rebuildable, so this runs once per ingest run rather than per
@@ -274,7 +297,7 @@ fn shared_with_me_name(agent_id: &str) -> String {
     format!("shared-with-me-{agent_id}")
 }
 
-fn room_latest_name(room: &str) -> String {
+pub(crate) fn room_latest_name(room: &str) -> String {
     format!("room-latest-{room}")
 }
 
@@ -614,6 +637,74 @@ impl MemNode {
 pub struct MemCli {
     working_dir: PathBuf,
     pub(crate) security_session_id: String,
+    /// A warm cache of the parsed name index, shared across clones of this handle (so the
+    /// long-lived kernel reuses one parse across all request threads). Keyed by a file
+    /// fingerprint of `names.json` + `names.log`, so any write — local or external — busts
+    /// it. `Arc<Mutex<…>>` so `MemCli::clone()` shares the same cache.
+    names_cache: Arc<Mutex<Option<NamesCache>>>,
+    /// The active local-index backend for this handle. Defaults from `CONCIERGE_INDEX`
+    /// (`json` unless `sqlite`). A field (not a per-op env read) so the choice is fixed at
+    /// construction, cheap to check on the hot path, and overridable in tests without
+    /// racing on the process-global env var.
+    index_backend: crate::index::IndexBackend,
+    /// Lazily-opened, cached SQLite index handle, shared across clones (so the long-lived
+    /// kernel reuses one warm connection across request threads). `None` until first use,
+    /// and never opened at all under the `json` backend.
+    index: Arc<Mutex<Option<crate::index::IndexDb>>>,
+    /// Warm cache of `store_stats()`, shared across clones. The reachability walk it runs is
+    /// O(sum of every named root's subgraph) and takes many seconds on a large store, so the
+    /// long-lived kernel computes it once and reuses it across request threads until the store
+    /// actually changes (names, blocks, or tombstones) — see `StatsFingerprint`. A walk
+    /// that was slow is also reused for a while after a change — see `StatsCache::reuse_for`.
+    stats_cache: Arc<Mutex<Option<StatsCache>>>,
+    /// The room messages this handle has already read, shared across its clones, so a
+    /// room that is read again and again is read from the disk once. See `room_walk`.
+    room_walks: room_walk::RoomWalks,
+    /// Held while the stats are counted, so that several callers never count side by side.
+    stats_count: Arc<Mutex<()>>,
+}
+
+/// A parsed name index plus the fingerprint of the files it was parsed from.
+#[derive(Debug)]
+struct NamesCache {
+    /// `(snapshot_mtime, snapshot_len, log_mtime, log_len)` — any change busts the cache.
+    fingerprint: (Option<SystemTime>, u64, Option<SystemTime>, u64),
+    map: HashMap<String, mem::cid::Cid>,
+}
+
+/// Cheap change-detector for `store_stats`: the names index fingerprint, plus the blocks
+/// directory and tombstones file `(mtime, len)`. Any add/bind/unbind/tombstone touches one
+/// of these, so an unchanged fingerprint means the cached `StoreStats` is still exact.
+type StatsFingerprint = (
+    (Option<SystemTime>, u64, Option<SystemTime>, u64),
+    (Option<SystemTime>, u64),
+    (Option<SystemTime>, u64),
+);
+
+#[derive(Debug)]
+struct StatsCache {
+    fingerprint: StatsFingerprint,
+    stats: StoreStats,
+    counted_at: Instant,
+    took: Duration,
+}
+
+impl StatsCache {
+    /// How long these stats may be shown although the store has changed since. A busy
+    /// store changes every few seconds, so counting anew at each change never ends. A
+    /// slow count is therefore kept for twenty times as long as it took (at most a
+    /// twentieth of one core), up to ten minutes. A fast one is never shown late.
+    /// After that time the next caller starts a new count and still gets these.
+    fn reuse_for(took: Duration) -> Duration {
+        if took < Duration::from_millis(250) {
+            return Duration::ZERO;
+        }
+        (took * 20).min(Duration::from_secs(600))
+    }
+
+    fn still_good(&self, fingerprint: &StatsFingerprint) -> bool {
+        self.fingerprint == *fingerprint || self.counted_at.elapsed() < Self::reuse_for(self.took)
+    }
 }
 
 impl MemCli {
@@ -627,9 +718,24 @@ impl MemCli {
     /// (the parent of the `.concierge` store). The `mem` library is linked
     /// directly (Phase A) — no subprocess.
     pub fn new(working_dir: impl Into<PathBuf>) -> Self {
+        Self::new_with_backend(working_dir, crate::index::IndexBackend::from_env())
+    }
+
+    /// Like [`new`](Self::new) but with an explicit index backend — used by tests to select
+    /// the SQLite path without touching the process-global `CONCIERGE_INDEX` env var.
+    pub fn new_with_backend(
+        working_dir: impl Into<PathBuf>,
+        index_backend: crate::index::IndexBackend,
+    ) -> Self {
         Self {
             working_dir: working_dir.into(),
             security_session_id: Self::new_security_session_id(),
+            names_cache: Arc::new(Mutex::new(None)),
+            index_backend,
+            index: Arc::new(Mutex::new(None)),
+            stats_cache: Arc::new(Mutex::new(None)),
+            room_walks: room_walk::RoomWalks::default(),
+            stats_count: Arc::new(Mutex::new(())),
         }
     }
 
@@ -665,7 +771,11 @@ impl MemCli {
         let cid = store
             .put_node(node, mem::node::Source::User)
             .map_err(|e| Error::Io(format!("put node: {e}")))?;
-        Ok(Cid(cid.to_string()))
+        let cid = Cid(cid.to_string());
+        // Index the block's metadata (Phase 2). Best-effort: the block is canonical, so a
+        // metadata miss is reconciled by recovery, never a failed put.
+        let _ = self.index_block_on_put(&cid);
+        Ok(cid)
     }
 
     /// Like [`put_json_value`](Self::put_json_value), but stamps a **deterministic**
@@ -684,7 +794,9 @@ impl MemCli {
         let cid = store
             .put_node_at(node, mem::node::Source::User, created_at)
             .map_err(|e| Error::Io(format!("put node: {e}")))?;
-        Ok(Cid(cid.to_string()))
+        let cid = Cid(cid.to_string());
+        let _ = self.index_block_on_put(&cid);
+        Ok(cid)
     }
 
     fn parse_live_record(&self, stdout: &str, cid: Cid) -> Result<Record> {
@@ -786,6 +898,228 @@ impl MemCli {
             .join(self.config()?.store.root.join("blocks")))
     }
 
+    /// Whether this handle resolves `name → CID` through the SQLite index (Phase 1b)
+    /// rather than the JSON `names.json`/`names.log`.
+    fn uses_sqlite_index(&self) -> bool {
+        self.index_backend == crate::index::IndexBackend::Sqlite
+    }
+
+    /// The local-index backend this handle uses (`json` by default, `sqlite` opt-in via
+    /// `CONCIERGE_INDEX`). Lets the kernel report which backing is live without reaching
+    /// into the env again.
+    pub fn index_backend(&self) -> crate::index::IndexBackend {
+        self.index_backend
+    }
+
+    /// Eagerly open (and run the one-time JSON→SQLite import for) the shared index
+    /// connection, so the long-lived kernel can hold it warm from startup instead of
+    /// paying the lazy open on the first name request. No-op under the JSON backend. The
+    /// connection is shared across `MemCli` clones, so this warms the *exact* connection
+    /// every later request reuses — one writer per process, as the plan intends.
+    pub fn warm_index(&self) -> Result<()> {
+        if self.uses_sqlite_index() {
+            self.with_index(|_| Ok(()))?;
+            // One-time block-metadata backfill for blocks that predate the SQLite backend.
+            self.backfill_block_index()?;
+            // Fold a grown durable names.log into its snapshot (best-effort, startup only).
+            // It rewrites names.json, so it is a name write: under the name-write locks,
+            // taken here with the index mutex NOT held (lock order: store locks, then the
+            // index mutex inside `with_index`).
+            if let Ok(_held) = crate::store_lock::name_write(&self.store_dir()?) {
+                if self.claim_authority().is_ok() {
+                    let _ = self.compact_names_log();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fold the durable `names.log` into `names.json` **from the SQLite authority** when the
+    /// log has grown past a threshold, then clear the log — bounding the journal and keeping
+    /// recovery-replay fast. Cheap no-op when the log is small. The snapshot is written from
+    /// SQLite (the live read index), so it always reflects the full current binding set.
+    ///
+    /// Decides via a single `metadata` stat (byte size), not by reading the whole file, so it
+    /// is cheap enough to call on **every bind** — not just at startup. Without that, a
+    /// long-running process that never restarts would grow `names.log` without bound (messaging
+    /// binds two names per message), since the durable append path does no inline compaction.
+    fn compact_names_log(&self) -> Result<()> {
+        // A names.log line is ~80–150 bytes, so 256 KiB ≈ a few thousand bindings between
+        // folds — large enough that compaction is rare/amortized, small enough to stay bounded.
+        const NAMES_LOG_COMPACT_BYTES: u64 = 256 * 1024;
+        let names_path = self.store_dir()?.join("names.json");
+        let log_path = names_path.with_extension("log");
+        let log_bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        if log_bytes < NAMES_LOG_COMPACT_BYTES {
+            return Ok(());
+        }
+        let pairs = self.with_index(|index| index.iter_names())?;
+        let mut map: HashMap<String, mem::cid::Cid> = HashMap::with_capacity(pairs.len());
+        for (name, cid_str) in pairs {
+            if let Ok(cid) = cid_str.parse::<mem::cid::Cid>() {
+                map.insert(name, cid);
+            }
+        }
+        mem::names::NameIndex::from_map(&names_path, map)
+            .compact()
+            .map_err(|error| Error::Io(format!("names log compact: {error}")))
+    }
+
+    /// Force a rebuild of the **derived** index by deleting its artifacts — `index.db`
+    /// (+ WAL/SHM), the turbovec vectors, and the Librarian snapshot. The canonical sources
+    /// are untouched: the
+    /// content-addressed blocks and the durable `names.log`/`names.json`. On the next open,
+    /// names replay from `names.log`, `block_index` backfills from the blocks, and the vector
+    /// index re-embeds. Run with the kernel stopped (it drops this handle's connection first,
+    /// but a separate running process would still hold its own). Returns the removed paths.
+    pub fn rebuild_index(&self) -> Result<Vec<String>> {
+        // Drop our cached connection so the DB file can be removed cleanly.
+        if let Ok(mut slot) = self.index.lock() {
+            *slot = None;
+        }
+        let dir = self.store_dir()?;
+        let derived = [
+            "index.db",
+            "index.db-wal",
+            "index.db-shm",
+            "vectors.tvim",
+            "vectors.tvmap.json",
+            // The Librarian metadata snapshot is also derived; drop it so the rebuild is clean
+            // (a stale snapshot would otherwise be ignored only because its `.tvim` is gone).
+            "index-snapshot.json",
+        ];
+        let mut removed = Vec::new();
+        for name in derived {
+            let path = dir.join(name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed.push(path.display().to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Io(format!("rebuild: remove {name}: {error}"))),
+            }
+        }
+        Ok(removed)
+    }
+
+    /// One-time backfill of `block_index` for blocks that predate the SQLite backend (or were
+    /// written before metadata indexing existed). Idempotent via the `blocks_backfilled` meta
+    /// flag; on-put indexing keeps it current thereafter. Enumerates the **same content scope
+    /// the Librarian indexes** (`scope_all`), so the resulting SQL graph matches the in-memory
+    /// one used for PageRank. Returns the number of blocks (re)indexed.
+    pub fn backfill_block_index(&self) -> Result<usize> {
+        if !self.uses_sqlite_index() {
+            return Ok(0);
+        }
+        if self
+            .with_index(|index| index.meta_get("blocks_backfilled"))?
+            .as_deref()
+            == Some("1")
+        {
+            return Ok(0);
+        }
+        // Fetch the whole content scope in ONE store open (`get_many`) instead of re-opening
+        // the store per block — backfill over a large store was O(nodes) opens otherwise.
+        let cids: Vec<Cid> = crate::retrieval::scope_all(self)?
+            .into_iter()
+            .map(Cid)
+            .collect();
+        let records = self.get_many(&cids)?;
+        let mut count = 0usize;
+        for cid in &cids {
+            // Best-effort per block: a non-record (HAMT internal node, ciphertext) is absent
+            // from `records` and simply isn't indexed. The block stays canonical regardless.
+            if let Some(record) = records.get(&cid.0) {
+                if self.index_record_meta(cid, record).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        self.with_index(|index| index.meta_set("blocks_backfilled", "1"))?;
+        Ok(count)
+    }
+
+    /// Run `f` with the cached SQLite index handle, lazily opening it (and running the
+    /// one-time JSON→SQLite name import) on first use. The handle is shared across clones
+    /// via the `Arc`, so the kernel keeps one warm connection across request threads.
+    fn with_index<T>(&self, f: impl FnOnce(&crate::index::IndexDb) -> Result<T>) -> Result<T> {
+        let mut slot = self
+            .index
+            .lock()
+            .map_err(|_| Error::Io("index handle lock poisoned".to_string()))?;
+        if slot.is_none() {
+            let index = self.open_index()?;
+            self.ensure_names_imported(&index)?;
+            *slot = Some(index);
+        }
+        f(slot.as_ref().expect("index handle was just opened"))
+    }
+
+    /// Build a store whose name index is hydrated from SQLite — used only by GC, so its
+    /// named roots come from `name_index` (never a now-frozen `names.json`). The general
+    /// [`open_store`](Self::open_store) leaves the names empty under the SQLite backend.
+    fn open_store_with_index_names(
+        &self,
+    ) -> Result<mem::store::Store<mem::blockstore::LocalBlocks>> {
+        let root = self.working_dir.join(self.config()?.store.root);
+        let blocks = mem::blockstore::LocalBlocks::new(root.join("blocks"));
+        let names_path = root.join("names.json");
+        let pairs = self.with_index(|index| index.iter_names())?;
+        let mut map: HashMap<String, mem::cid::Cid> = HashMap::with_capacity(pairs.len());
+        for (name, cid_str) in pairs {
+            if let Ok(cid) = cid_str.parse::<mem::cid::Cid>() {
+                map.insert(name, cid);
+            }
+        }
+        Ok(mem::store::Store::new(
+            blocks,
+            mem::names::NameIndex::from_map(names_path, map),
+        ))
+    }
+
+    /// Populate `block_index` for a freshly-put block (Phase 2). Gated on the SQLite backend
+    /// and **best-effort**: the block is already canonical in the blockstore, so a metadata
+    /// failure never fails the put — Phase 4's watermark/recovery reconciles a miss.
+    fn index_block_on_put(&self, cid: &Cid) -> Result<()> {
+        if !self.uses_sqlite_index() {
+            return Ok(());
+        }
+        let record = self.get(&CidOrName::Cid(cid.clone()))?;
+        self.index_record_meta(cid, &record)
+    }
+
+    /// Extract one record's metadata and upsert it into `block_index`. Shared by the on-put
+    /// path and the batched backfill so both index **identically** — kind/created_at, the
+    /// canonical searchable text (the same `searchable_text` the Librarian embeds), and the
+    /// outbound links via the same `links_from_record_json` extraction. Tombstones are skipped.
+    /// Callers gate on `uses_sqlite_index` before calling.
+    fn index_record_meta(&self, cid: &Cid, record: &Record) -> Result<()> {
+        let Record::Live {
+            kind, body_json, ..
+        } = record
+        else {
+            return Ok(());
+        };
+        // `created_at` is top-level in the record JSON (MemRecord.created_at).
+        let created_at = serde_json::from_str::<serde_json::Value>(body_json)
+            .ok()
+            .and_then(|value| value.get("created_at").and_then(serde_json::Value::as_u64))
+            .map(|t| t as i64);
+        // Record the canonical searchable text (all string leaves, CIDs skipped) — the exact
+        // text the Librarian embeds — so Phase 3's embed worker can trust `block_index.text`.
+        let text = crate::retrieval::searchable_text(body_json);
+        let text = (!text.trim().is_empty()).then_some(text);
+        let links: Vec<String> = self
+            .links_from_record_json(body_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|link| link.0)
+            .collect();
+        let links_json = serde_json::to_string(&links)
+            .map_err(|e| Error::Io(format!("index: serialize links: {e}")))?;
+        self.with_index(|index| {
+            index.upsert_block(&cid.0, kind, created_at, text.as_deref(), Some(&links_json))
+        })
+    }
+
     /// Open the `mem` store in-process, rooted at the same `.concierge` path the
     /// CLI used (`working_dir` + the config's store root). Built per call to
     /// mirror the CLI's load→op→persist model — `NameIndex` writes atomically, so
@@ -794,9 +1128,69 @@ impl MemCli {
     fn open_store(&self) -> Result<mem::store::Store<mem::blockstore::LocalBlocks>> {
         let root = self.working_dir.join(self.config()?.store.root);
         let blocks = mem::blockstore::LocalBlocks::new(root.join("blocks"));
-        let names = mem::names::NameIndex::load(root.join("names.json"))
+        let names_path = root.join("names.json");
+
+        // Under the SQLite backend, names live in the index, not `names.json`. Every name
+        // read/write is routed there (resolve/bind/unbind/names), and GC uses
+        // `open_store_with_index_names`, so this store's NameIndex is intentionally **empty**
+        // — and we skip parsing `names.json` entirely (the per-op lag this phase removes).
+        if self.uses_sqlite_index() {
+            return Ok(mem::store::Store::new(
+                blocks,
+                mem::names::NameIndex::from_map(names_path, HashMap::new()),
+            ));
+        }
+
+        let log_path = names_path.with_extension("log");
+        let fp = Self::names_fingerprint(&names_path, &log_path);
+
+        // Warm cache: if neither the snapshot nor the log changed since we last parsed, build
+        // the index from the cached map (a cheap clone) instead of re-reading + re-parsing the
+        // whole index on every request. This is what keeps the long-lived kernel's reads fast.
+        if let Ok(cache) = self.names_cache.lock() {
+            if let Some(entry) = cache.as_ref() {
+                if entry.fingerprint == fp {
+                    let names = mem::names::NameIndex::from_map(names_path, entry.map.clone());
+                    return Ok(mem::store::Store::new(blocks, names));
+                }
+            }
+        }
+
+        // Miss: parse the snapshot + replay the log once. Cache the result only if the files
+        // didn't change while we were loading (a concurrent write — or our own compaction
+        // inside `load` — bumps the fingerprint, so we just re-parse next time rather than
+        // ever caching a stale map).
+        let names = mem::names::NameIndex::load(&names_path)
             .map_err(|e| Error::Io(format!("open names index: {e}")))?;
+        let fp_after = Self::names_fingerprint(&names_path, &log_path);
+        if fp_after == fp {
+            if let Ok(mut cache) = self.names_cache.lock() {
+                *cache = Some(NamesCache {
+                    fingerprint: fp,
+                    map: names.snapshot_map().clone(),
+                });
+            }
+        }
         Ok(mem::store::Store::new(blocks, names))
+    }
+
+    /// Cheap change-detector for the name index: the modified-time and byte length of the
+    /// snapshot and the append-only log. An append changes the log's length even if the
+    /// filesystem's mtime resolution is coarse, so a write can never go unnoticed.
+    fn names_fingerprint(
+        snapshot: &std::path::Path,
+        log: &std::path::Path,
+    ) -> (Option<SystemTime>, u64, Option<SystemTime>, u64) {
+        let (snap_mtime, snap_len) = Self::file_fingerprint(snapshot);
+        let (log_mtime, log_len) = Self::file_fingerprint(log);
+        (snap_mtime, snap_len, log_mtime, log_len)
+    }
+
+    fn file_fingerprint(path: &std::path::Path) -> (Option<SystemTime>, u64) {
+        match std::fs::metadata(path) {
+            Ok(meta) => (meta.modified().ok(), meta.len()),
+            Err(_) => (None, 0),
+        }
     }
 
     /// A `LocalBlocks` over this store's block dir, for the day-tier HAMT (which
@@ -1024,6 +1418,15 @@ impl MemCli {
 
     /// Every name → CID binding in the store (the names browser source).
     pub fn names(&self) -> Result<Vec<(String, Cid)>> {
+        if self.uses_sqlite_index() {
+            return self.with_index(|index| {
+                Ok(index
+                    .iter_names()?
+                    .into_iter()
+                    .map(|(name, cid)| (name, Cid(cid)))
+                    .collect())
+            });
+        }
         let store = self.open_store()?;
         Ok(store
             .names()
@@ -1096,48 +1499,113 @@ impl MemCli {
     /// root re-opens the store (and re-parses `names.json`) for every node, which
     /// is O(nodes) store opens — minutes on a large store. This is one open total.
     pub fn reachable_union(&self, roots: &[Cid]) -> Result<std::collections::HashSet<String>> {
-        let store = self.open_store()?;
-        let mut out = std::collections::HashSet::new();
-        for root in roots {
-            if let Ok(parsed) = root.0.parse::<mem::cid::Cid>() {
-                if let Ok(blocks) = store.reachable(&parsed) {
-                    for block in blocks {
-                        out.insert(block.to_string());
-                    }
-                }
-            }
-        }
-        Ok(out)
+        Ok(self
+            .reachable_blocks(roots)?
+            .iter()
+            .map(|cid| cid.to_string())
+            .collect())
+    }
+
+    /// The blocks behind [`Self::reachable_union`]: each read once, however many roots
+    /// share it, and the tombstone ledger (tens of megabytes on an old store) read at
+    /// most once, when the first missing block is met.
+    fn reachable_blocks<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Cid>,
+    ) -> Result<std::collections::HashSet<mem::cid::Cid>> {
+        let blocks = self.blockstore()?;
+        let ledger = std::cell::OnceCell::new();
+        Ok(mem::dag::reachable_union(
+            &blocks,
+            roots.into_iter().filter_map(|root| root.0.parse().ok()),
+            |cid| {
+                ledger
+                    .get_or_init(|| blocks.load_tombstones().ok())
+                    .as_ref()
+                    .is_some_and(|tombstones| tombstones.contains(cid))
+            },
+        ))
+    }
+
+    /// The last counted stats, if they may still be shown for `fingerprint`.
+    fn cached_stats(&self, fingerprint: &StatsFingerprint) -> Option<StoreStats> {
+        let cache = self.stats_cache.lock().ok()?;
+        let entry = cache.as_ref()?;
+        entry.still_good(fingerprint).then(|| entry.stats.clone())
+    }
+
+    /// The last stats, however old, if counting them was slow.
+    fn slow_stats(&self) -> Option<StoreStats> {
+        let cache = self.stats_cache.lock().ok()?;
+        let entry = cache.as_ref()?;
+        (!StatsCache::reuse_for(entry.took).is_zero()).then(|| entry.stats.clone())
     }
 
     /// Store / DAG metrics for the explorer's stats rail.
+    ///
+    /// Only the first slow count is waited for. The window gives the kernel twenty
+    /// seconds and then counts the whole store itself, so once there are stats, they are
+    /// returned at once and a new count runs beside them.
     pub fn store_stats(&self) -> Result<StoreStats> {
-        let names = self.names()?;
+        if let Some(stats) = self.cached_stats(&self.stats_fingerprint()?) {
+            return Ok(stats);
+        }
+        if let Some(stats) = self.slow_stats() {
+            let mem = self.clone();
+            std::thread::spawn(move || {
+                // Somebody is counting already: theirs will do.
+                let Ok(_counting) = mem.stats_count.try_lock() else {
+                    return;
+                };
+                if mem.count_stats_if_changed().is_err() {
+                    // The next caller counts in person and is told what is wrong.
+                    if let Ok(mut cache) = mem.stats_cache.lock() {
+                        *cache = None;
+                    }
+                }
+            });
+            return Ok(stats);
+        }
+        // One count at a time: whoever waited here takes the result of the one before.
+        let _counting = self.stats_count.lock().unwrap_or_else(|e| e.into_inner());
+        self.count_stats_if_changed()
+    }
+
+    fn stats_fingerprint(&self) -> Result<StatsFingerprint> {
+        let store_root = self.store_dir()?;
+        Ok((
+            Self::names_fingerprint(
+                &store_root.join("names.json"),
+                &store_root.join("names.log"),
+            ),
+            Self::file_fingerprint(&self.blocks_dir()?),
+            Self::file_fingerprint(&store_root.join("tombstones.json")),
+        ))
+    }
+
+    /// Count the store, unless the last stats still hold. The caller holds `stats_count`.
+    fn count_stats_if_changed(&self) -> Result<StoreStats> {
+        // Taken before the count: a change during it must not pass for counted.
+        let fingerprint = self.stats_fingerprint()?;
+        if let Some(stats) = self.cached_stats(&fingerprint) {
+            return Ok(stats);
+        }
         let blocks_dir = self.blocks_dir()?;
+        let tomb_path = self.store_dir()?.join("tombstones.json");
+        let started = Instant::now();
+
+        let names = self.names()?;
         let blocks = std::fs::read_dir(&blocks_dir)
             .map(|rd| {
-                rd.filter(|e| e.as_ref().map(|e| e.path().is_file()).unwrap_or(false))
+                rd.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
                     .count()
             })
             .unwrap_or(0);
         // Reachable = the union of every named root's subgraph, computed at the
-        // block level in-process (no record bodies, no spawn) — orders of
-        // magnitude cheaper than the old `self.walk` per name. Every bound name
-        // is a root.
-        let store = self.open_store()?;
-        let mut reachable: BTreeSet<String> = BTreeSet::new();
-        for (_name, root) in &names {
-            if let Ok(parsed) = root.0.parse::<mem::cid::Cid>() {
-                if let Ok(blocks) = store.reachable(&parsed) {
-                    for block in blocks {
-                        reachable.insert(block.to_string());
-                    }
-                }
-            }
-        }
-        let tomb_path = self
-            .working_dir
-            .join(self.config()?.store.root.join("tombstones.json"));
+        // block level in-process (no record bodies, no spawn). Every bound name
+        // is a root. This is the expensive part the cache above protects.
+        let reachable = self.reachable_blocks(names.iter().map(|(_name, root)| root))?;
         let tombstones = std::fs::read_to_string(&tomb_path)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1147,13 +1615,22 @@ impl MemCli {
                 _ => 0,
             })
             .unwrap_or(0);
-        Ok(StoreStats {
+        let stats = StoreStats {
             names: names.len(),
             blocks,
             reachable: reachable.len(),
             orphans: blocks.saturating_sub(reachable.len()),
             tombstones,
-        })
+        };
+        if let Ok(mut cache) = self.stats_cache.lock() {
+            *cache = Some(StatsCache {
+                fingerprint,
+                stats: stats.clone(),
+                counted_at: Instant::now(),
+                took: started.elapsed(),
+            });
+        }
+        Ok(stats)
     }
 
     fn import_verified_car(
@@ -1267,6 +1744,331 @@ fn period_start_unix(label: &str) -> u64 {
     (days_from_civil(year, month, 1).max(0) as u64) * 86_400
 }
 
+/// What a strict bind expects the name to be bound to just before it writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindExpect {
+    /// Whatever it is now.
+    Any,
+    /// Not bound at all.
+    Absent,
+    /// Bound to exactly this CID.
+    Current(Cid),
+}
+
+fn parse_cid(cid: &Cid) -> Result<mem::cid::Cid> {
+    cid.0
+        .parse()
+        .map_err(|e| Error::CidNotFound(format!("invalid cid {}: {e}", cid.0)))
+}
+
+impl MemCli {
+    /// Bind `name` to `cid` only if the record is in the store and the name is bound
+    /// as `expect` says, all in one step that neither the clean-up nor another name
+    /// write can enter (store_lock.rs).
+    ///
+    /// * [`Error::RecordMissing`]: the record is not on disk (the clean-up may have
+    ///   removed it since it was written). Nothing was changed. Writing the same
+    ///   content again restores the same CID, and the bind can be retried.
+    /// * [`Error::BindConflict`]: the name is not bound as expected. Nothing was changed.
+    ///
+    /// Once this returns `Ok`, the name keeps the record through every later clean-up:
+    /// a clean-up cannot have been running between the check and the write, and one
+    /// that starts afterwards reads the name.
+    pub fn bind_checked(&self, name: &str, cid: &Cid, expect: &BindExpect) -> Result<()> {
+        let parsed = parse_cid(cid)?;
+        let wanted = match expect {
+            BindExpect::Current(current) => Some(parse_cid(current)?.to_string()),
+            _ => None,
+        };
+        let _held = crate::store_lock::name_write(&self.store_dir()?)?;
+        self.claim_authority()?;
+        let present = mem::blockstore::Blockstore::has(&self.blockstore()?, &parsed)
+            .map_err(|e| Error::Io(format!("look for record {parsed}: {e}")))?;
+        if !present {
+            return Err(Error::RecordMissing(parsed.to_string()));
+        }
+        let found = match self.resolve_fresh(name) {
+            Ok(cid) => Some(parse_cid(&cid)?.to_string()),
+            Err(Error::NameUnbound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let conflict = |expected: String| Error::BindConflict {
+            name: name.to_string(),
+            expected,
+            found: found.clone().unwrap_or_else(|| "not bound".to_string()),
+        };
+        match expect {
+            BindExpect::Any => {}
+            BindExpect::Absent if found.is_some() => return Err(conflict("not bound".to_string())),
+            BindExpect::Absent => {}
+            BindExpect::Current(_) if found != wanted => {
+                return Err(conflict(wanted.unwrap_or_default()))
+            }
+            BindExpect::Current(_) => {}
+        }
+        self.bind_locked(name, &parsed)
+    }
+
+    /// Check, with a store lock held, that this handle's name backend is the one that
+    /// keeps this store's names; called on every name write and every clean-up.
+    ///
+    /// * no marker yet: this handle's backend becomes the store's (first use);
+    /// * the marker names this backend: nothing to do;
+    /// * the marker says json and this handle is SQLite: the store passes to SQLite.
+    ///   The index is made to hold exactly the names the JSON files hold now, and
+    ///   then the marker is written. If that stops part-way the marker still says
+    ///   json and the same step runs again next time;
+    /// * the marker says sqlite and this handle is JSON: refused. There is no way back;
+    /// * the marker cannot be read or says something else: refused.
+    ///
+    /// The caller's lock keeps every other name write and clean-up out meanwhile.
+    pub(crate) fn claim_authority(&self) -> Result<()> {
+        use crate::store_lock::Authority;
+        let dir = self.store_dir()?;
+        let mine = if self.uses_sqlite_index() {
+            Authority::Sqlite
+        } else {
+            Authority::Json
+        };
+        match (crate::store_lock::authority(&dir)?, mine) {
+            (Some(theirs), mine) if theirs == mine => Ok(()),
+            // The names files hold every bind either backend ever made (the SQLite
+            // backend journals each of its own there too), so a JSON handle adopting
+            // an unmarked store already reads all of them.
+            (None, Authority::Json) => crate::store_lock::set_authority(&dir, Authority::Json),
+            // An unmarked store adopted by SQLite. An index.db may already be there,
+            // filled by an import made at some earlier open; it is a copy, possibly
+            // an old one, and is NOT taken as the names merely because it exists
+            // (CK326-R2). The names files decide, name by name; see `adopt_names`.
+            (None, Authority::Sqlite) => {
+                self.adopt_names(false)?;
+                crate::store_lock::set_authority(&dir, Authority::Sqlite)
+            }
+            (Some(Authority::Json), Authority::Sqlite) => {
+                self.adopt_names(true)?;
+                crate::store_lock::set_authority(&dir, Authority::Sqlite)
+            }
+            (Some(_), _) => Err(Error::NameAuthority(
+                "this store's names are kept by the SQLite index, and this program is set to the \
+                 JSON names files (CONCIERGE_INDEX)"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Make `name_index` hold the names this store has, as the SQLite backend takes it
+    /// over. The caller holds a store lock.
+    ///
+    /// `json_kept_them` (the marker said json): the names files ARE the names; the
+    /// index is made to hold exactly those.
+    ///
+    /// Otherwise (no marker: a store from before markers, used by either backend or
+    /// both): the names files still decide, because every bind by either backend
+    /// was appended there, in the order made. One exception, name by name: where the
+    /// files bind a name to a record that is NOT in the store and the index holds
+    /// another binding for that name, the index's binding is kept. That is the trace
+    /// of a SQLite bind that died between its journal line and its commit, whose
+    /// record an older clean-up then removed.
+    fn adopt_names(&self, json_kept_them: bool) -> Result<()> {
+        let mut names = self.json_names_map()?;
+        if !json_kept_them {
+            let blocks = self.blockstore()?;
+            let index: BTreeMap<String, String> = self
+                .with_index(|index| index.iter_names())?
+                .into_iter()
+                .collect();
+            for (name, held) in &index {
+                let Some(journaled) = names.get(name) else {
+                    continue; // unbound in the files after the index copied it
+                };
+                if journaled == held {
+                    continue;
+                }
+                let parsed = parse_cid(&Cid(journaled.clone()))?;
+                let present = mem::blockstore::Blockstore::has(&blocks, &parsed)
+                    .map_err(|e| Error::Io(format!("look for record {parsed}: {e}")))?;
+                if !present {
+                    names.insert(name.clone(), held.clone());
+                }
+            }
+        }
+        let pairs: Vec<(String, String)> = names.into_iter().collect();
+        self.with_index(|index| {
+            index.replace_names(&pairs)?;
+            index.mark_names_migrated()
+        })
+    }
+
+    /// SQLite backend only (the JSON backend's journal IS its names): make names.log say
+    /// exactly what `name_index` says, by appending a correcting line for every name
+    /// on which they differ. The caller holds the clean-up lock, so no name is being
+    /// written meanwhile. How many lines were appended.
+    ///
+    /// The journal can differ from the index only where a journaled write stopped
+    /// between its journal line and its commit (the program died, or the commit failed
+    /// and the correcting line could not be written), or where a failed append could
+    /// not be cut back out. If this cannot finish, the clean-up does not run.
+    pub(crate) fn settle_journal(&self) -> Result<usize> {
+        if !self.uses_sqlite_index() {
+            return Ok(0);
+        }
+        let journal = self.json_names_map()?;
+        let index: BTreeMap<String, String> = self
+            .with_index(|index| index.iter_names())?
+            .into_iter()
+            .collect();
+        let names_path = self.store_dir()?.join("names.json");
+        let mut corrected = 0;
+        for (name, cid) in &index {
+            if journal.get(name) != Some(cid) {
+                let parsed = parse_cid(&Cid(cid.clone()))?;
+                mem::names::NameIndex::append_bind_to_log(&names_path, name, &parsed)
+                    .map_err(|e| Error::Io(format!("names log correction: {e}")))?;
+                corrected += 1;
+            }
+        }
+        for name in journal.keys().filter(|name| !index.contains_key(*name)) {
+            mem::names::NameIndex::append_unbind_to_log(&names_path, name)
+                .map_err(|e| Error::Io(format!("names log correction: {e}")))?;
+            corrected += 1;
+        }
+        Ok(corrected)
+    }
+
+    /// Remove a name. The caller holds the name-write locks. `Ok(existed)`.
+    /// The same commit rules as [`bind_locked`](Self::bind_locked).
+    pub(crate) fn unbind_locked(&self, name: &str) -> Result<bool> {
+        if !self.uses_sqlite_index() {
+            let mut store = self.open_store()?;
+            return store
+                .unbind(name)
+                .map_err(|e| Error::Io(format!("unbind {name}: {e}")));
+        }
+        let names_path = self.store_dir()?.join("names.json");
+        let earlier = match self.resolve_fresh(name) {
+            Ok(cid) => Some(parse_cid(&cid)?),
+            Err(Error::NameUnbound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let journal = || {
+            mem::names::NameIndex::append_unbind_to_log(&names_path, name)
+                .map_err(|e| Error::Io(format!("names log append: {e}")))
+        };
+        let removed = self.with_index(|index| Ok(index.unbind_name_journaled(name, journal)))?;
+        match removed {
+            Ok(existed) => {
+                // Bound the durable journal (best-effort; never fails the unbind).
+                let _ = self.compact_names_log();
+                Ok(existed)
+            }
+            Err((error, false)) => Err(error),
+            Err((error, true)) => {
+                let corrected = match &earlier {
+                    Some(cid) => mem::names::NameIndex::append_bind_to_log(&names_path, name, cid),
+                    None => Ok(()),
+                };
+                Err(match corrected {
+                    Ok(()) => error,
+                    Err(_) => Error::Io(format!(
+                        "{error}; the name is bound as before, but names.log is one record ahead of the index for {name:?}"
+                    )),
+                })
+            }
+        }
+    }
+
+    /// The name's binding as the authoritative index has it now.
+    fn resolve_fresh(&self, name: &str) -> Result<Cid> {
+        if self.uses_sqlite_index() {
+            return self.with_index(|index| {
+                index
+                    .resolve_name(name)?
+                    .map(Cid)
+                    .ok_or_else(|| Error::NameUnbound(name.to_string()))
+            });
+        }
+        let store = self.open_store()?;
+        store
+            .resolve(name)
+            .map(|cid| Cid(cid.to_string()))
+            .map_err(|_| Error::NameUnbound(name.to_string()))
+    }
+
+    /// Write the binding. The caller holds the name-write locks (store_lock.rs);
+    /// this takes none, so it is safe to call with them held.
+    ///
+    /// When it returns an error the name is bound as it was before the call. The
+    /// exceptions say so in the error's own text: a journal one record ahead (SQLite
+    /// branch), and a names log that could be neither written nor put back
+    /// (`mem::names::UNCERTAIN`).
+    ///
+    /// JSON backend: the binding IS one appended, synced line of names.log. Until that
+    /// line is written nothing changed; once it is, the bind is done and `Ok`, whether
+    /// or not the fold of the log into names.json that may follow succeeds. A line
+    /// whose write or sync fails is cut back out of the log.
+    ///
+    /// SQLite backend: `name_index` is what `resolve` and the clean-up read, so its
+    /// commit is the commit point. names.log is the durable journal a lost index.db is
+    /// rebuilt from. Inside one SQLite transaction: write the row, append the journal
+    /// line, commit.
+    ///   * the row or the journal append fails: rolled back, nothing changed;
+    ///   * the commit fails after the journal line was written: a correcting line (the
+    ///     earlier binding, or an unbind) is appended so the journal agrees again; if
+    ///     that also fails the error says the journal is one record ahead;
+    ///   * the program dies between the journal line and the commit: the journal is one
+    ///     record ahead of the index. Reads and the clean-up use the index, so they see
+    ///     the earlier binding. That bind never answered, so either outcome is a true
+    ///     one; what must not happen is a name left on a swept record, and
+    ///     [`settle_journal`](Self::settle_journal) sees to that: every clean-up first
+    ///     makes the journal say what the index says, and only then sweeps. A rebuild
+    ///     of the index BEFORE the next clean-up replays the journal and so completes
+    ///     that bind (its record is still there, nothing having swept it); a rebuild
+    ///     AFTER it finds the journal already corrected.
+    pub(crate) fn bind_locked(&self, name: &str, parsed: &mem::cid::Cid) -> Result<()> {
+        if self.uses_sqlite_index() {
+            let names_path = self.store_dir()?.join("names.json");
+            let earlier = match self.resolve_fresh(name) {
+                Ok(cid) => Some(parse_cid(&cid)?),
+                Err(Error::NameUnbound(_)) => None,
+                Err(error) => return Err(error),
+            };
+            let journal = || {
+                mem::names::NameIndex::append_bind_to_log(&names_path, name, parsed)
+                    .map_err(|e| Error::Io(format!("names log append: {e}")))
+            };
+            let written = self.with_index(|index| {
+                Ok(index.bind_name_journaled(name, &parsed.to_string(), journal))
+            })?;
+            if let Err((error, journaled)) = written {
+                if !journaled {
+                    return Err(error);
+                }
+                let corrected = match &earlier {
+                    Some(cid) => mem::names::NameIndex::append_bind_to_log(&names_path, name, cid),
+                    None => mem::names::NameIndex::append_unbind_to_log(&names_path, name),
+                };
+                return Err(match corrected {
+                    Ok(()) => error,
+                    Err(_) => Error::Io(format!(
+                        "{error}; the name is bound as before, but names.log is one record ahead of the index for {name:?}"
+                    )),
+                });
+            }
+            // Bound the durable journal: fold it into names.json once it grows large enough
+            // (best-effort — a failure here never fails the bind, and startup compacts too).
+            let _ = self.compact_names_log();
+            // Match the JSON path's observability: `store.bind` emits this trace line, so
+            // the SQLite path must too (it is a stderr observer only — never behaviour).
+            mem::trace::bind(name, parsed);
+            return Ok(());
+        }
+        let mut store = self.open_store()?;
+        store
+            .bind(name, *parsed)
+            .map_err(|e| Error::Io(format!("bind {name}: {e}")))
+    }
+}
+
 impl CoreBinding for MemCli {
     fn put_node(&self, node: &Node) -> Result<Cid> {
         let mut value: serde_json::Value = serde_json::from_str(&node.fields_json)
@@ -1307,22 +2109,16 @@ impl CoreBinding for MemCli {
     }
 
     fn bind(&self, name: &str, cid: &Cid) -> Result<()> {
-        let parsed: mem::cid::Cid = cid
-            .0
-            .parse()
-            .map_err(|e| Error::CidNotFound(format!("invalid cid {}: {e}", cid.0)))?;
-        let mut store = self.open_store()?;
-        store
-            .bind(name, parsed)
-            .map_err(|e| Error::Io(format!("bind {name}: {e}")))
+        // Validate the CID format under either backend (canonicalise before storing).
+        let parsed = parse_cid(cid)?;
+        // Not while the clean-up runs, and one name write at a time (store_lock.rs).
+        let _held = crate::store_lock::name_write(&self.store_dir()?)?;
+        self.claim_authority()?;
+        self.bind_locked(name, &parsed)
     }
 
     fn resolve(&self, name: &str) -> Result<Cid> {
-        let store = self.open_store()?;
-        store
-            .resolve(name)
-            .map(|cid| Cid(cid.to_string()))
-            .map_err(|_| Error::NameUnbound(name.to_string()))
+        self.resolve_fresh(name)
     }
 
     fn get(&self, key: &CidOrName) -> Result<Record> {
@@ -1382,16 +2178,41 @@ impl CoreBinding for MemCli {
     }
 
     fn gc(&self, policy: &GcPolicy) -> Result<GcReport> {
+        // This binds names (through `bind`, which takes the name-write locks), so it
+        // runs BEFORE the clean-up lock is taken: nothing that holds a store lock may
+        // call a function that takes one.
+        self.coord_keep_outbox_history()?;
+        // From here to the last delete no name can be written. The store is opened,
+        // and so the names are read, only after the lock is held: a record named
+        // before this point is seen as named, and one named after it is not swept
+        // by this pass's view of the names, because its bind waits for the pass.
+        let _held = crate::store_lock::cleanup(&self.store_dir()?)?;
+        self.claim_authority()?;
+        // Before anything is swept the journal is made to say what the index says, so
+        // no later rebuild of the index can bring back a name this pass did not see.
+        self.settle_journal()?;
         let keep = policy
             .keep_checkpoints
             .unwrap_or(self.config()?.checkpoint.keep_checkpoints);
-        let store = self.open_store()?;
+        // Named roots must come from the live index. Under SQLite the general `open_store`
+        // has an empty NameIndex, so GC hydrates one from `name_index` (else it would see no
+        // roots and prune live blocks).
+        let store = if self.uses_sqlite_index() {
+            self.open_store_with_index_names()?
+        } else {
+            self.open_store()?
+        };
         // `checkpoint_name` is mem's well-known chain-head pointer (default
         // `latest`); core does not override it, matching the prior CLI behavior.
         let report = store
             .gc(&mem::gc::RetentionPolicy {
                 keep_checkpoints: keep as usize,
                 checkpoint_name: "latest".to_string(),
+                settle: if policy.sweep_fresh {
+                    std::time::Duration::ZERO
+                } else {
+                    mem::gc::SETTLE
+                },
             })
             .map_err(|e| Error::Io(format!("gc: {e}")))?;
         Ok(GcReport {
@@ -1446,6 +2267,14 @@ impl CoreBinding for MemCli {
                     .is_some())
             }
         }
+    }
+
+    fn day_event_keys(&self, date: &str) -> Result<std::collections::HashSet<String>> {
+        Ok(self
+            .day_events(date)?
+            .into_iter()
+            .map(|(key, _cid)| key)
+            .collect())
     }
 
     fn roll_up_calendar(&self) -> Result<()> {

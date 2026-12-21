@@ -4,8 +4,10 @@
 
 use crate::cid::Cid;
 use atomic_write_file::AtomicWriteFile;
-use std::io::Write;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// A content-addressed block store.
 ///
@@ -33,6 +35,38 @@ pub struct LocalBlocks {
     pub root: PathBuf,
 }
 
+/// When a block was last written or put again. A time that cannot be read, or that
+/// lies in the future, counts as just now: when in doubt the clean-up keeps it.
+enum Age {
+    Absent,
+    Unknown,
+    Since(SystemTime),
+}
+
+fn unless_absent(done: std::io::Result<()>) -> std::io::Result<()> {
+    match done {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Opened for reading: the owner of a file may set its time even if it is read-only.
+fn start_age_over(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.set_modified(SystemTime::now())
+}
+
+fn cids_in(dir: &Path) -> anyhow::Result<Vec<Cid>> {
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut cids = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        cids.extend(name.to_str().and_then(|name| name.parse::<Cid>().ok()));
+    }
+    Ok(cids)
+}
+
 impl LocalBlocks {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -58,33 +92,209 @@ impl LocalBlocks {
         crate::tombstones::Tombstones::load(path)
     }
 
+    /// Where the clean-up puts blocks before it deletes them: beside the blocks
+    /// directory, so that moving one is a single rename.
+    fn aside_dir(&self) -> PathBuf {
+        self.root.with_file_name("blocks-aside")
+    }
+
     /// Every block CID currently on disk, for GC's sweep. Filenames that don't
     /// parse as CIDs are skipped — only blocks live in this directory.
     pub fn iter_cids(&self) -> anyhow::Result<Vec<Cid>> {
-        if !self.root.try_exists()? {
-            return Ok(Vec::new());
-        }
-        let mut cids = Vec::new();
-        for entry in std::fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() {
-                if let Ok(cid) = name.parse::<Cid>() {
-                    cids.push(cid);
-                }
-            }
-        }
-        Ok(cids)
+        cids_in(&self.root)
     }
 
-    /// Delete a block from disk. GC-only: content addressing means re-`put`ting
-    /// the same bytes restores the identical CID, so this never loses identity.
-    /// Already-absent is success (idempotent sweep).
-    pub fn remove(&self, cid: &Cid) -> anyhow::Result<()> {
-        match std::fs::remove_file(self.path_for(cid)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("block {cid} not removable: {e}")),
+    /// Take a block out of use without deleting it. GC-only. From here on a `put`
+    /// of the same bytes writes the block anew, and `get` still finds it.
+    pub(crate) fn set_aside(&self, cid: &Cid) -> anyhow::Result<()> {
+        std::fs::create_dir_all(self.aside_dir())?;
+        let to = self.aside_dir().join(cid.to_string());
+        unless_absent(std::fs::rename(self.path_for(cid), to))
+            .map_err(|e| anyhow::anyhow!("block {cid} cannot be set aside: {e}"))
+    }
+
+    /// Undo [`Self::set_aside`]. The block is in use again, so its age starts over.
+    pub(crate) fn bring_back(&self, cid: &Cid) -> anyhow::Result<()> {
+        let from = self.aside_dir().join(cid.to_string());
+        unless_absent(start_age_over(&from))
+            .and_then(|()| unless_absent(std::fs::rename(&from, self.path_for(cid))))
+            .map_err(|e| anyhow::anyhow!("block {cid} cannot be brought back: {e}"))
+    }
+
+    /// Bring back whatever is set aside: what a pass that was cut short left there.
+    pub(crate) fn bring_all_back(&self) -> anyhow::Result<()> {
+        let left = cids_in(&self.aside_dir())?;
+        left.iter().try_for_each(|cid| self.bring_back(cid))
+    }
+
+    /// Delete a block that was set aside. It never touches the blocks in use, so a
+    /// block put again or claimed in the meantime stays. `true` if the block is gone.
+    pub(crate) fn delete_aside(&self, cid: &Cid) -> anyhow::Result<bool> {
+        let removed = match std::fs::remove_file(self.aside_dir().join(cid.to_string())) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => anyhow::bail!("block {cid} not removable: {e}"),
+        };
+        Ok(removed && !self.path_for(cid).try_exists()?)
+    }
+
+    /// The turn that keeps a deletion out of the middle of a `put`. A `put` holds it
+    /// with others (`alone` false) from before it writes its block until it has
+    /// claimed what the block reaches; the clean-up holds it alone while it deletes.
+    /// It is given back when the returned file is dropped.
+    pub(crate) fn turn(&self, alone: bool) -> anyhow::Result<std::fs::File> {
+        let path = self.root.with_file_name("blocks.lock");
+        let held = || -> std::io::Result<std::fs::File> {
+            std::fs::create_dir_all(path.parent().unwrap_or(Path::new("")))?;
+            let file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            if alone {
+                file.lock()?;
+            } else {
+                file.lock_shared()?;
+            }
+            Ok(file)
+        };
+        held().map_err(|e| anyhow::anyhow!("no turn at {}: {e}", path.display()))
+    }
+
+    /// `put`, with something done between writing the block and claiming what it
+    /// reaches. `put` does nothing there; a test waits there.
+    pub(crate) fn put_then(&self, bytes: &[u8], written: impl FnOnce()) -> anyhow::Result<Cid> {
+        let cid = crate::cid::compute(bytes);
+        let _turn = self.turn(false)?;
+        // Content-addressed: identical bytes map to the same path, so an
+        // existing block may be reused only if it really is this content.
+        if !self.reuse(&cid)? {
+            self.write_block(&cid, bytes)?;
         }
+        written();
+        self.claim_what_it_reaches(&cid)?;
+        Ok(cid)
+    }
+
+    /// Is a file there under this block's id, in use or set aside? Nothing is read,
+    /// so this does not say that its bytes are good. When in doubt, no: the caller
+    /// then reads the block and learns what is wrong with it.
+    pub fn is_kept(&self, cid: &Cid) -> bool {
+        let there = |path: PathBuf| path.try_exists().unwrap_or(false);
+        there(self.path_for(cid)) || there(self.aside_dir().join(cid.to_string()))
+    }
+
+    /// Is this block still set aside? A writer may have claimed it since.
+    pub(crate) fn is_aside(&self, cid: &Cid) -> bool {
+        let aside = self.aside_dir().join(cid.to_string());
+        aside.try_exists().unwrap_or(true)
+    }
+
+    /// Set aside, with no copy written anew: what the clean-up is about to delete.
+    pub(crate) fn is_only_aside(&self, cid: &Cid) -> bool {
+        self.is_aside(cid) && !self.path_for(cid).try_exists().unwrap_or(false)
+    }
+
+    /// Is a clean-up holding anything aside? When in doubt, yes.
+    fn any_aside(&self) -> bool {
+        match std::fs::read_dir(self.aside_dir()) {
+            Ok(mut left) => left.next().is_some(),
+            Err(e) => e.kind() != ErrorKind::NotFound,
+        }
+    }
+
+    /// Take a block back from the clean-up, for a record that links to it. If the
+    /// clean-up deleted it at this very moment, the record must not be accepted.
+    fn claim(&self, cid: &Cid) -> anyhow::Result<()> {
+        if !self.is_aside(cid) {
+            return Ok(());
+        }
+        self.bring_back(cid)?;
+        if self.path_for(cid).try_exists()? {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "block {cid} was deleted by a clean-up while a record linking to it was saved"
+        )
+    }
+
+    /// The write barrier. While a clean-up holds blocks aside, a block that was just
+    /// written takes back everything it reaches. It runs AFTER the block is written:
+    /// what is set aside later is set aside before the clean-up's second look, which
+    /// sees the new block; what is set aside already is claimed here. The caller
+    /// holds the turn, so nothing is deleted between the write and the claim.
+    fn claim_what_it_reaches(&self, cid: &Cid) -> anyhow::Result<()> {
+        if !self.any_aside() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let mut stack = crate::dag::block_links(self, cid).unwrap_or_default();
+        while let Some(link) = stack.pop() {
+            if seen.insert(link) {
+                self.claim(&link)?;
+                stack.extend(crate::dag::block_links(self, &link).unwrap_or_default());
+            }
+        }
+        Ok(())
+    }
+
+    /// Was this block written, or put again, less than `within` ago? See [`Age`].
+    pub(crate) fn is_fresh(&self, cid: &Cid, within: Duration) -> bool {
+        match self.written_at(cid) {
+            Age::Absent => false,
+            Age::Unknown => !within.is_zero(),
+            Age::Since(at) => at.elapsed().map_or(!within.is_zero(), |age| age < within),
+        }
+    }
+
+    /// Was this block written, or put again, at `start` or later?
+    pub(crate) fn is_written_since(&self, cid: &Cid, start: SystemTime) -> bool {
+        match self.written_at(cid) {
+            Age::Absent => false,
+            Age::Unknown => true,
+            Age::Since(at) => at >= start,
+        }
+    }
+
+    fn written_at(&self, cid: &Cid) -> Age {
+        let aside = self.aside_dir().join(cid.to_string());
+        let meta = std::fs::metadata(self.path_for(cid)).or_else(|_| std::fs::metadata(aside));
+        match meta.and_then(|meta| meta.modified()) {
+            Ok(at) => Age::Since(at),
+            Err(e) if e.kind() == ErrorKind::NotFound => Age::Absent,
+            Err(_) => Age::Unknown,
+        }
+    }
+
+    /// The bytes of a block, in use or set aside. The last look is for a block that
+    /// was brought back between the first two.
+    fn read(&self, cid: &Cid) -> std::io::Result<Vec<u8>> {
+        let path = self.path_for(cid);
+        let absent = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
+        match std::fs::read(&path) {
+            Err(e) if absent(&e) => match std::fs::read(self.aside_dir().join(cid.to_string())) {
+                Err(e) if absent(&e) => std::fs::read(&path),
+                other => other,
+            },
+            other => other,
+        }
+    }
+
+    /// Is this very block there, and has its age just started over? `false` means it
+    /// has to be written: it is absent, damaged, or its time cannot be set.
+    ///
+    /// The order matters. The time is set first and the block looked for after; the
+    /// clean-up moves a block first and reads its time after. So either the clean-up
+    /// sees the new time, or this sees that the block is gone.
+    fn reuse(&self, cid: &Cid) -> anyhow::Result<bool> {
+        let path = self.path_for(cid);
+        let existing = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => anyhow::bail!("block {cid} not readable: {e}"),
+        };
+        Ok(crate::cid::compute(&existing) == *cid
+            && start_age_over(&path).is_ok()
+            && path.try_exists()?)
     }
 
     fn write_block(&self, cid: &Cid, bytes: &[u8]) -> anyhow::Result<()> {
@@ -98,25 +308,13 @@ impl LocalBlocks {
 
 impl Blockstore for LocalBlocks {
     fn put(&self, bytes: &[u8]) -> anyhow::Result<Cid> {
-        let cid = crate::cid::compute(bytes);
-        // Content-addressed: identical bytes map to the same path, so an
-        // existing block may be reused only if it really is this content.
-        let path = self.path_for(&cid);
-        if path.try_exists()? {
-            let existing = std::fs::read(&path)
-                .map_err(|e| anyhow::anyhow!("block {cid} not readable: {e}"))?;
-            if crate::cid::compute(&existing) == cid {
-                return Ok(cid);
-            }
-        }
-        self.write_block(&cid, bytes)?;
-        Ok(cid)
+        self.put_then(bytes, || {})
     }
 
     fn get(&self, cid: &Cid) -> anyhow::Result<Vec<u8>> {
-        let path = self.path_for(cid);
-        let bytes =
-            std::fs::read(&path).map_err(|e| anyhow::anyhow!("block {cid} not readable: {e}"))?;
+        let bytes = self
+            .read(cid)
+            .map_err(|e| anyhow::anyhow!("block {cid} not readable: {e}"))?;
         let actual = crate::cid::compute(&bytes);
         if &actual != cid {
             anyhow::bail!("block {cid} hash mismatch: file hashes to {actual}");
@@ -125,13 +323,11 @@ impl Blockstore for LocalBlocks {
     }
 
     fn has(&self, cid: &Cid) -> anyhow::Result<bool> {
-        let path = self.path_for(cid);
-        if !path.try_exists()? {
-            return Ok(false);
+        match self.read(cid) {
+            Ok(bytes) => Ok(crate::cid::compute(&bytes) == *cid),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow::anyhow!("block {cid} not readable: {e}")),
         }
-        let bytes =
-            std::fs::read(&path).map_err(|e| anyhow::anyhow!("block {cid} not readable: {e}"))?;
-        Ok(crate::cid::compute(&bytes) == *cid)
     }
 
     /// Consult the on-disk ledger so a walk can tell "GC pruned this" (a
@@ -242,5 +438,45 @@ mod tests {
 
         assert_eq!(bs.put(data).unwrap(), cid);
         assert_eq!(bs.get(&cid).unwrap(), data);
+    }
+
+    fn aged(bs: &LocalBlocks, data: &[u8]) -> (Cid, PathBuf) {
+        let cid = bs.put(data).unwrap();
+        let path = bs.path_for(&cid);
+        let then = SystemTime::now() - Duration::from_secs(7200);
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_modified(then).unwrap();
+        (cid, path)
+    }
+
+    /// CL07-R3: `put` says yes only if the block's age really started over.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_block_put_again_is_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, bs) = store();
+        let (cid, path) = aged(&bs, b"read only");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(bs.put(b"read only").unwrap(), cid);
+        assert!(bs.is_fresh(&cid, Duration::from_secs(60)));
+    }
+
+    /// A locked file can be neither renewed nor replaced.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_block_that_cannot_be_renewed_is_an_error() {
+        let (_d, bs) = store();
+        let (_, path) = aged(&bs, b"locked");
+        let flag = |word: &str| {
+            let done = std::process::Command::new("chflags")
+                .arg(word)
+                .arg(&path)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        flag("uchg");
+        let put = bs.put(b"locked");
+        flag("nouchg");
+        assert!(put.is_err(), "no promise for a block whose age stays old");
     }
 }

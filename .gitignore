@@ -42,6 +42,8 @@ ENV/
 .env
 .env.local
 .env.*.local
+.dev.vars
+.dev.vars.*
 *.secret
 *.key
 !/crates/crypto/tests/fixtures/*.key

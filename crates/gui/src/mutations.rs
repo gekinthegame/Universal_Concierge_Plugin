@@ -2,6 +2,20 @@ use super::*;
 use concierge_core::{cid_link, Node, YaraScanner};
 use concierge_net::content_message_id;
 
+/// The public IPFS gateway a pinned site or record is linked through. Another
+/// gateway can be named in `CONCIERGE_PUBLIC_GATEWAY` (scheme and host, no path).
+const DEFAULT_PUBLIC_GATEWAY_HOST: &str = "ipfs.io";
+
+/// The link to `id` under `kind` (`ipfs` or `ipns`) on the public gateway.
+fn gateway_url(kind: &str, id: &str) -> String {
+    let gateway = std::env::var("CONCIERGE_PUBLIC_GATEWAY")
+        .ok()
+        .map(|named| named.trim().trim_end_matches('/').to_string())
+        .filter(|named| !named.is_empty())
+        .unwrap_or_else(|| format!("https://{DEFAULT_PUBLIC_GATEWAY_HOST}"));
+    format!("{gateway}/{kind}/{id}")
+}
+
 /// A one-shot callback that completes an OAuth exchange from the returned code.
 type OAuthFinish = Box<dyn FnOnce(&str) -> Result<String, String> + Send>;
 
@@ -13,7 +27,7 @@ pub(super) fn handle_mutation(
 ) -> Response {
     let response = match path {
         "/api/ingest" => mutation_ingest(mem, options, body),
-        "/api/ingest-path" => mutation_ingest_path(mem, body),
+        "/api/ingest-path" => mutation_ingest_path(mem, options, body),
         "/api/lock" => mutation_lock(mem, body),
         "/api/unlock" => mutation_unlock(mem, body),
         "/api/clear-for-egress" => mutation_clear_for_egress(mem, body),
@@ -40,6 +54,8 @@ pub(super) fn handle_mutation(
         "/api/opendevin/detach" => mutation_opendevin_attach(mem, false),
         "/api/copilot/attach" => mutation_copilot_attach(mem, true),
         "/api/copilot/detach" => mutation_copilot_attach(mem, false),
+        "/api/claude-app/attach" => mutation_claude_app_attach(mem, true),
+        "/api/claude-app/detach" => mutation_claude_app_attach(mem, false),
         "/api/claude-code/ingest" => claude_code_ingest(mem),
         "/api/aider/ingest" => aider_ingest(mem),
         "/api/codex/ingest" => codex_ingest(mem),
@@ -51,6 +67,7 @@ pub(super) fn handle_mutation(
         "/api/cursor/ingest" => cursor_ingest(mem),
         "/api/opendevin/ingest" => opendevin_ingest(mem),
         "/api/copilot/ingest" => copilot_ingest(mem),
+        "/api/claude-app/ingest" => claude_app_ingest(mem),
         "/api/sidekick/enable" => mutation_sidekick(mem, true),
         "/api/sidekick/disable" => mutation_sidekick(mem, false),
         "/api/update/check" => mutation_update_check(mem),
@@ -67,6 +84,8 @@ pub(super) fn handle_mutation(
         "/api/thread/delete" => mutation_thread_delete(mem, body),
         "/api/site/deploy-plan" => mutation_site_deploy_plan(mem, options, body),
         "/api/site/publish" => mutation_publish_site(mem, options, body),
+        "/api/domain/plan" => mutation_domain_plan(mem, options, body),
+        "/api/domain/apply" => mutation_domain_apply(mem, options, body),
         "/api/site/checkpoint/save" => mutation_save_checkpoint(mem, body),
         "/api/deploy/credentials" => mutation_deploy_credentials(mem, body),
         "/api/deploy/test" => mutation_deploy_test(mem, body),
@@ -110,6 +129,23 @@ pub(super) fn handle_mutation(
         "/api/network/pair/phrase" => mutation_pair_phrase(body),
         "/api/network/pair/approve" => mutation_pair_approve(mem, body),
         "/api/network/pair/accept" => mutation_pair_accept(mem, body),
+        "/api/homestead/forge" => mutation_homestead_forge(mem, body),
+        "/api/homestead/desk" => mutation_homestead_desk(mem, body),
+        "/api/homestead/land/build" => mutation_homestead_land_build(mem, body),
+        "/api/homestead/default-land" => mutation_homestead_default_land(mem, body),
+        "/api/homestead/resident" => mutation_homestead_resident(options, body),
+        "/api/homestead/presence" => mutation_homestead_presence(mem, options, body),
+        "/api/homestead/land/private-plan" => {
+            mutation_homestead_land_private_plan(mem, options, body)
+        }
+        "/api/homestead/land/private-publish" => {
+            mutation_homestead_land_private_publish(mem, options, body)
+        }
+        "/api/homestead/portal/unlock" => mutation_homestead_portal_unlock(mem, body),
+        "/api/homestead/portal/issue" => mutation_homestead_portal_issue(mem, body),
+        "/api/homestead/portal/guest-open" => mutation_homestead_portal_guest_open(mem, body),
+        "/api/homestead/portal/revoke" => mutation_homestead_portal_revoke(mem, body),
+        "/api/atlas/anonymity" => mutation_atlas_anonymity(mem, body),
         _ => Response::not_found(),
     };
     // Surface every action in the System Console so the user sees what the concierge
@@ -170,6 +206,8 @@ fn mutation_label(path: &str) -> Option<&'static str> {
         "/api/authorize-publish" => "authorized a public publish (egress)",
         "/api/convert-private" => "converted a node to private (encrypted)",
         "/api/site/publish" => "published a website",
+        "/api/domain/plan" => "reviewed a custom domain setup plan",
+        "/api/domain/apply" => "applied custom domain setup changes",
         "/api/site/checkpoint/save" => "saved a Studio checkpoint",
         "/api/deploy/credentials" => "saved deploy credentials (0600, on-device)",
         "/api/deploy/test" => "tested a publishing connection",
@@ -191,6 +229,18 @@ fn mutation_label(path: &str) -> Option<&'static str> {
         "/api/wallet/settings" => "updated wallet settings",
         "/api/wallet/proposals/resolve" => "resolved an AI transaction proposal",
         "/api/mcp/write" => "toggled MCP write tools",
+        "/api/homestead/forge" => "queued a forge task for a resident (the Anvil)",
+        "/api/homestead/desk" => "handed a resident a desk task (chat or world)",
+        "/api/homestead/land/build" => "built & signed a land manifest",
+        "/api/homestead/default-land" => "set the Homestead's default land",
+        "/api/homestead/resident" => "moved a Homestead resident (droid)",
+        "/api/homestead/land/private-plan" => "reviewed a private land publication",
+        "/api/homestead/land/private-publish" => "published a private encrypted land",
+        "/api/homestead/portal/unlock" => "walked through a portal (owner unseal)",
+        "/api/homestead/portal/issue" => "approved a visitor at a portal (issued a bearer key)",
+        "/api/homestead/portal/guest-open" => "entered a portal as a visitor (bearer key)",
+        "/api/homestead/portal/revoke" => "revoked a portal capability (re-locked the door)",
+        "/api/atlas/anonymity" => "set the Atlas geo Anonymity Switch",
         "/api/canvas/snapshot" => "snapshotted the canvas",
         "/api/canvas/pwa" => "made the project installable as a mobile app (PWA)",
         "/api/canvas/new" => "started a fresh Studio project",
@@ -473,6 +523,516 @@ fn mutation_update_rules_source(mem: &MemCli, body: &str) -> Response {
 /// `POST /api/brain/model`: persist which model the Brain routes to. Body:
 /// `{ "model": "<id>" }`. An empty string clears the selection, so we read the field
 /// directly (not via `body_str`, which rejects empty strings).
+/// Allowlisted forge task keys — must mirror the resident's `allowlisted_task`. The GUI
+/// only ever forwards a key from this set; the resident maps it to a fixed argv.
+const FORGE_TASKS: &[&str] = &["check", "test", "web"];
+
+/// A resident name is used to build a filename, so keep it to safe characters (no path
+/// traversal, no separators).
+fn is_safe_resident_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// `POST /api/homestead/forge`: the Anvil. Queue an ALLOWLISTED harness task for a resident
+/// to run in ITS OWN process — neither the GUI nor the kernel executes anything here. We
+/// only forward a task *key* (validated against `FORGE_TASKS`) by writing a one-shot command
+/// file the resident polls; the result returns via `GET /api/homestead/forge`. CSRF + the
+/// loopback gate already protect this route like every other mutation.
+fn mutation_homestead_forge(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let name = value
+        .get("name")
+        .and_then(|item| item.as_str())
+        .unwrap_or("resident-1");
+    if !is_safe_resident_name(name) {
+        return Response::bad_request("invalid resident name");
+    }
+    let task = match value.get("task").and_then(|item| item.as_str()) {
+        Some(task) if FORGE_TASKS.contains(&task) => task,
+        _ => return Response::bad_request("unknown forge task"),
+    };
+    let store = match mem.store_dir() {
+        Ok(path) => path,
+        Err(error) => return Response::error(error.to_string()),
+    };
+    let workspace = match std::fs::canonicalize(homestead_workspace_root(mem)) {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => return Response::bad_request("workspace path is not a folder"),
+        Err(error) => return Response::error(format!("workspace unavailable: {error}")),
+    };
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .to_string();
+    let cmd_path = store.join("residents").join(format!("{name}.cmd"));
+    let payload = serde_json::json!({
+        "id": id,
+        "task": task,
+        "workspace": workspace.to_string_lossy()
+    })
+    .to_string();
+    match atomic_local_write(&cmd_path, payload.as_bytes()) {
+        Ok(()) => {
+            Response::json(serde_json::json!({ "ok": true, "id": id, "task": task }).to_string())
+        }
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+/// Desk task modes a resident understands (see `crates/resident`): `chat` answers, `world`
+/// turns the answer into a walk on the land.
+const DESK_MODES: &[&str] = &["chat", "world"];
+/// Longest desk task accepted — a prompt, not a document.
+const DESK_TASK_MAX: usize = 4000;
+
+/// `POST /api/homestead/desk`: hand a resident a desk task. Writes
+/// `<store>/residents/<name>.agent` (`{id, task, mode}`) — the same inbox a file drop feeds —
+/// which the resident process picks up, runs as a real session turn on its local model, and
+/// answers in `<name>.agentresult`. The desk chat window (`/desk?name=`) polls
+/// `GET /api/homestead/desk?name=` for that answer. Control + memory only: nothing here
+/// publishes.
+fn mutation_homestead_desk(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let name = value
+        .get("name")
+        .and_then(|item| item.as_str())
+        .unwrap_or("coder");
+    if !is_safe_resident_name(name) {
+        return Response::bad_request("invalid resident name");
+    }
+    let task = value
+        .get("task")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if task.is_empty() {
+        return Response::bad_request("task is empty");
+    }
+    if task.len() > DESK_TASK_MAX {
+        return Response::bad_request("task is too long");
+    }
+    let mode = value
+        .get("mode")
+        .and_then(|item| item.as_str())
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or_else(|| "chat".to_string());
+    if !DESK_MODES.contains(&mode.as_str()) {
+        return Response::bad_request("unknown desk mode (chat | world)");
+    }
+    let store = match mem.store_dir() {
+        Ok(path) => path,
+        Err(error) => return Response::error(error.to_string()),
+    };
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+        .to_string();
+    let inbox = store.join("residents").join(format!("{name}.agent"));
+    let payload = serde_json::json!({ "id": id, "task": task, "mode": mode }).to_string();
+    match atomic_local_write(&inbox, payload.as_bytes()) {
+        Ok(()) => Response::json(
+            serde_json::json!({ "ok": true, "id": id, "name": name, "mode": mode }).to_string(),
+        ),
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+/// `POST /api/homestead/land/build`: build and sign a `concierge-land.json` manifest from
+/// the posted engine-neutral core (name, coordinates, renderer, portals, residents) plus an
+/// optional `render` block. The core is signed with the node's AgentID (no new keys). This
+/// only builds + signs the manifest; pinning the land to the network goes through the
+/// existing consent-gated publish path.
+fn mutation_homestead_land_build(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let core: concierge_core::homestead::LandCore = match serde_json::from_value(value.clone()) {
+        Ok(core) => core,
+        Err(error) => return Response::bad_request(&format!("invalid land core: {error}")),
+    };
+    let render = value
+        .get("render")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Err(error) = concierge_core::homestead::validate_core_and_render(&core, &render) {
+        return Response::bad_request(&format!("invalid land manifest: {error}"));
+    }
+    match concierge_core::homestead::LandManifest::build_signed(mem, core, render) {
+        Ok(manifest) => match manifest.to_json() {
+            Ok(json) => Response::new(200, "application/json; charset=utf-8", json.into_bytes()),
+            Err(error) => Response::error(error.to_string()),
+        },
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+/// `POST /api/homestead/default-land` `{folder_name}`: persist which land the Homestead tab
+/// opens by default. This writes `<store>/canvas/.homestead-land` — a pointer *decoupled* from
+/// Studio's `.active`, so choosing a land to look at in the Homestead never re-points the
+/// project Studio is editing. The name is a bare folder name under the canvas root (no
+/// traversal) that must actually exist as a renderable project.
+fn mutation_homestead_default_land(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let name = match body_str(&value, "folder_name") {
+        Ok(name) => name.trim().to_string(),
+        Err(response) => return response,
+    };
+    // A bare folder name only — reject anything that could escape the canvas root.
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || name.starts_with('.')
+        || name.contains("..")
+    {
+        return Response::bad_request("invalid land name");
+    }
+    let store = match mem.store_dir() {
+        Ok(path) => path,
+        Err(error) => return Response::error(error.to_string()),
+    };
+    let canvas_root = store.join("canvas");
+    if !canvas_root.join(&name).join("index.html").is_file() {
+        return Response::bad_request("no such land");
+    }
+    if let Err(error) = std::fs::write(canvas_root.join(".homestead-land"), name.as_bytes()) {
+        return Response::error(format!("persist default land: {error}"));
+    }
+    Response::json(serde_json::json!({ "ok": true }).to_string())
+}
+
+/// `POST /api/homestead/resident` — drive a land resident (droid) from the host or an agent.
+/// Body: `{ "role": "builder", "gx": 12, "gy": 8 }` to walk to a tile, or
+/// `{ "role": "builder", "dx": 1, "dy": 0 }` for one relative step. The shaped event is pushed
+/// to the Homestead feed; the land's capability bridge animates it (`resident_goto` /
+/// `resident_move` → `coworkMoveResident`). This is the host-side half of AI droid control.
+fn mutation_homestead_resident(options: &GuiOptions, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match crate::shape_resident_command(&value) {
+        Some(event) => {
+            options.emit_homestead_event_json(event.clone());
+            Response::json(serde_json::json!({ "ok": true, "event": event }).to_string())
+        }
+        None => Response::bad_request(
+            "resident move needs a `role` plus target `gx`,`gy` (walk to a tile) or relative `dx`,`dy` (one step)",
+        ),
+    }
+}
+
+fn mutation_homestead_land_private_plan(
+    mem: &MemCli,
+    options: &GuiOptions,
+    body: &str,
+) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let name = match body_str(&value, "name") {
+        Ok(name) => name.trim(),
+        Err(response) => return response,
+    };
+    let folder = match body_str(&value, "folder") {
+        Ok(folder) => folder.trim(),
+        Err(response) => return response,
+    };
+    match mem.review_private_land_deploy(name, folder) {
+        Ok(plan) => match options.cache_site_deploy_review(plan.clone()) {
+            Ok(review_token) => Response::json(
+                serde_json::json!({ "review_token": review_token, "plan": plan }).to_string(),
+            ),
+            Err(error) => Response::error(error.to_string()),
+        },
+        Err(error) => Response::bad_request(&error.to_string()),
+    }
+}
+
+fn mutation_homestead_land_private_publish(
+    mem: &MemCli,
+    options: &GuiOptions,
+    body: &str,
+) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let review_token = match body_str(&value, "review_token") {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let password = match body_str(&value, "password") {
+        Ok(password) => password,
+        Err(response) => return response,
+    };
+    if value
+        .get("acknowledge_private")
+        .and_then(|value| value.as_bool())
+        != Some(true)
+    {
+        return Response::bad_request(
+            "private land publishing requires manifest and ciphertext acknowledgement",
+        );
+    }
+    let Some(reviewed) = options.reviewed_site_deploy(review_token) else {
+        return Response::bad_request("private land review token is missing or expired");
+    };
+    match mem.publish_private_land(&reviewed, password) {
+        Ok(receipt) => {
+            options.discard_review(review_token);
+            Response::json(
+                serde_json::json!({
+                    "private": true,
+                    "ciphertext_root": receipt.cid,
+                    "source_cid": receipt.source_cid,
+                    "status": receipt.status,
+                    "endpoint": receipt.endpoint,
+                    "manifest_digest": reviewed.manifest_digest,
+                    "files": reviewed.manifest.len(),
+                    "total_bytes": reviewed.total_bytes,
+                })
+                .to_string(),
+            )
+        }
+        Err(error) => mutation_error(&error),
+    }
+}
+
+const PRIVATE_LAND_PACKAGE_MEDIA_TYPE: &str = "application/vnd.concierge.land-package+json";
+
+fn resolve_portal_private_root(mem: &MemCli, root: &str) -> Option<String> {
+    mem.current_private_root(root).ok().flatten()
+}
+
+fn locked_private_response() -> Response {
+    Response::json(serde_json::json!({ "state": "locked", "private": true }).to_string())
+}
+
+fn locked_guest_response() -> Response {
+    Response::json(serde_json::json!({ "state": "locked", "guest": true }).to_string())
+}
+
+/// Pull the cleartext land package out of a freshly unsealed private graph. A
+/// private land is pinned as a typed mem blob whose payload is the
+/// `concierge-private-land-package` JSON, so the world can render it once
+/// decrypted. Returns `Null` if the package block is absent or unparseable (the
+/// door still opens; the world just shows the plaintext root).
+fn recovered_land_package(recovered: &concierge_core::RecoveredPrivate) -> serde_json::Value {
+    recovered
+        .plaintext_root_blob_json(PRIVATE_LAND_PACKAGE_MEDIA_TYPE)
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// `POST /api/homestead/portal/unlock`: the OWNER walks through a door. A public
+/// target opens immediately; a `private:<root>` target is unsealed from the local
+/// vault with the store password. An unseal failure returns `state:"locked"` (the
+/// door simply stays shut) rather than an error, so the gate reads spatially. No
+/// key material crosses this boundary — only the decrypted land content.
+fn mutation_homestead_portal_unlock(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let target = match body_str(&value, "target") {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    match concierge_core::homestead::parse_portal_target(target) {
+        concierge_core::homestead::PortalTarget::Public(addr) => Response::json(
+            serde_json::json!({ "state": "open", "public": true, "target": addr }).to_string(),
+        ),
+        concierge_core::homestead::PortalTarget::Private(root) => {
+            if root.is_empty() {
+                return Response::bad_request("private door target is missing a ciphertext root");
+            }
+            let Some(current_root) = resolve_portal_private_root(mem, &root) else {
+                return locked_private_response();
+            };
+            let password = match body_str(&value, "password") {
+                Ok(password) => password,
+                Err(response) => return response,
+            };
+            match mem.read_encrypted_private(&current_root, password) {
+                Ok(recovered) => Response::json(
+                    serde_json::json!({
+                        "state": "open",
+                        "private": true,
+                        "ciphertext_root": current_root,
+                        "plaintext_root": recovered.plaintext_root,
+                        "blocks": recovered.blocks.len(),
+                        "land": recovered_land_package(&recovered),
+                    })
+                    .to_string(),
+                ),
+                // No capability or wrong password: the door stays locked. Detail-free
+                // so a probing page learns nothing about which check failed.
+                Err(_) => locked_private_response(),
+            }
+        }
+    }
+}
+
+/// `POST /api/homestead/portal/issue`: the Consent Gate's APPROVE step. The owner
+/// (store password) issues a read-only bearer key for a private door, which an
+/// approved visitor presents at `/portal/guest-open`. The key is returned only to
+/// this loopback caller and is never persisted; revoking is `/portal/revoke`.
+fn mutation_homestead_portal_issue(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let target = match body_str(&value, "target") {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let password = match body_str(&value, "password") {
+        Ok(password) => password,
+        Err(response) => return response,
+    };
+    let root = match concierge_core::homestead::parse_portal_target(target) {
+        concierge_core::homestead::PortalTarget::Private(root) if !root.is_empty() => root,
+        _ => return Response::bad_request("only a private door can issue a capability"),
+    };
+    let Some(current_root) = resolve_portal_private_root(mem, &root) else {
+        return locked_private_response();
+    };
+    match mem.issue_private_read_capability(&current_root, password) {
+        Ok(capability) => match serde_json::to_value(&capability) {
+            Ok(capability) => Response::json(
+                serde_json::json!({
+                    "state": "approved",
+                    "ciphertext_root": current_root,
+                    "capability": capability
+                })
+                .to_string(),
+            ),
+            Err(error) => Response::error(error.to_string()),
+        },
+        Err(error) => mutation_error(&error),
+    }
+}
+
+/// `POST /api/homestead/portal/guest-open`: a VISITOR walks through the current
+/// private door with a bearer key the owner issued. No store password is involved.
+/// The bearer must match the door's current ciphertext root; after revoke, stale
+/// bearers and stale door targets return `state:"locked"`.
+fn mutation_homestead_portal_guest_open(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let target = match body_str(&value, "target") {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let root = match concierge_core::homestead::parse_portal_target(target) {
+        concierge_core::homestead::PortalTarget::Private(root) if !root.is_empty() => root,
+        _ => return Response::bad_request("a visitor bearer can only open a private door"),
+    };
+    let capability = match value.get("capability").cloned() {
+        Some(capability) => capability,
+        None => return Response::bad_request("a bearer capability is required to enter"),
+    };
+    let capability: concierge_core::PrivateCapability = match serde_json::from_value(capability) {
+        Ok(capability) => capability,
+        Err(error) => return Response::bad_request(&format!("invalid capability: {error}")),
+    };
+    let Some(current_root) = resolve_portal_private_root(mem, &root) else {
+        return locked_guest_response();
+    };
+    if capability.ciphertext_root != current_root {
+        return locked_guest_response();
+    }
+    match mem.read_private_with_capability(&capability) {
+        Ok(recovered) => Response::json(
+            serde_json::json!({
+                "state": "open",
+                "guest": true,
+                "ciphertext_root": current_root,
+                "plaintext_root": recovered.plaintext_root,
+                "blocks": recovered.blocks.len(),
+                "land": recovered_land_package(&recovered),
+            })
+            .to_string(),
+        ),
+        Err(_) => locked_guest_response(),
+    }
+}
+
+/// `POST /api/homestead/portal/revoke`: re-lock a private door. Rotation re-encrypts
+/// the graph under fresh keys at the next capability epoch, so every previously
+/// issued bearer key is locked out of the new root. **Honest limit:** this cannot
+/// un-send ciphertext blocks a visitor already fetched (see `rotate_private_capability`).
+fn mutation_homestead_portal_revoke(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let target = match body_str(&value, "target") {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let password = match body_str(&value, "password") {
+        Ok(password) => password,
+        Err(response) => return response,
+    };
+    let root = match concierge_core::homestead::parse_portal_target(target) {
+        concierge_core::homestead::PortalTarget::Private(root) if !root.is_empty() => root,
+        _ => return Response::bad_request("only a private door can be revoked"),
+    };
+    let root = resolve_portal_private_root(mem, &root).unwrap_or(root);
+    match mem.rotate_private_capability(&root, password) {
+        Ok(rotation) => Response::json(
+            serde_json::json!({
+                "state": "relocked",
+                "old_root": rotation.old_ciphertext_root,
+                "new_root": rotation.new_ciphertext_root,
+                "capability_epoch": rotation.capability_epoch,
+            })
+            .to_string(),
+        ),
+        Err(error) => mutation_error(&error),
+    }
+}
+
+/// `POST /api/atlas/anonymity`: flip the Anonymity Switch. `geo_opt_in:false`
+/// (the default) keeps every land in the location-free ocean; `true` lets the Atlas
+/// place this node's lands at their real geo. No location is derived while off.
+fn mutation_atlas_anonymity(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let geo_opt_in = match value.get("geo_opt_in").and_then(|item| item.as_bool()) {
+        Some(geo_opt_in) => geo_opt_in,
+        None => return Response::bad_request("missing geo_opt_in (boolean)"),
+    };
+    match mem.set_homestead_geo_opt_in(geo_opt_in) {
+        Ok(()) => Response::json(serde_json::json!({ "geo_opt_in": geo_opt_in }).to_string()),
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
 fn mutation_brain_model(mem: &MemCli, body: &str) -> Response {
     let value = match parse_body(body) {
         Ok(value) => value,
@@ -500,7 +1060,7 @@ pub(super) fn sites_json(mem: &MemCli) -> CoreResult<String> {
                 "dir": site.dir,
                 "last_cid": site.last_cid,
                 "published_at": site.published_at,
-                "url": format!("https://ipfs.io/ipns/{}", site.ipns),
+                "url": gateway_url("ipns", &site.ipns),
             })
         })
         .collect();
@@ -527,6 +1087,59 @@ pub(super) fn valid_site_name(name: &str) -> bool {
 /// public fields). Tokens/passwords are NEVER serialized to the GUI.
 pub(super) fn deploy_status_json(mem: &MemCli) -> CoreResult<String> {
     Ok(mem.deploy_status()?.to_string())
+}
+
+pub(super) fn domain_providers_json() -> CoreResult<String> {
+    Ok(serde_json::json!({ "providers": concierge_core::domain_provider_catalog() }).to_string())
+}
+
+/// Read-only custom-domain status. This regenerates the current plan using the
+/// connected DNS provider, so callers can poll for delegation/DNS progress
+/// without applying any changes.
+pub(super) fn domain_status_json(mem: &MemCli, query: &str) -> CoreResult<String> {
+    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    let domain = params
+        .get("domain")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| Error::Io("domain is required".to_string()))?;
+    let platform = params
+        .get("platform")
+        .map(String::as_str)
+        .unwrap_or("ipfs")
+        .to_string();
+    let domain_provider = params.get("domain_provider").cloned();
+    let site_name = params
+        .get("site_name")
+        .or_else(|| params.get("name"))
+        .cloned()
+        .unwrap_or_default();
+    let target_url = params
+        .get("target_url")
+        .or_else(|| params.get("url"))
+        .cloned()
+        .unwrap_or_default();
+    let mode = params
+        .get("mode")
+        .map(|value| concierge_core::DomainHostMode::parse(value))
+        .transpose()
+        .map_err(Error::Io)?
+        .unwrap_or_default();
+    let plan = mem.review_domain_setup(concierge_core::DomainSetupRequest {
+        domain: domain.clone(),
+        platform,
+        domain_provider,
+        site_name,
+        target_url,
+        mode,
+        ipns_name: params
+            .get("ipns_name")
+            .or_else(|| params.get("ipns"))
+            .cloned(),
+        cid: params.get("cid").cloned(),
+    })?;
+    Ok(serde_json::json!({ "plan": plan }).to_string())
 }
 
 /// Non-secret pinning-service status (which services are configured + their endpoints).
@@ -1052,7 +1665,7 @@ fn mutation_pin_site(mem: &MemCli, body: &str) -> Response {
     };
     match mem.pin_site(&name, &folder, &service, &password) {
         Ok(receipt) => {
-            let url = format!("https://ipfs.io/ipns/{}/", receipt.ipns_name);
+            let url = gateway_url("ipns", &receipt.ipns_name) + "/";
             // Snapshot in Checkpoints with the live URL (so it gets a copyable link too).
             let _ = record_site_checkpoint(
                 mem,
@@ -1109,7 +1722,7 @@ fn mutation_pin_record(mem: &MemCli, body: &str) -> Response {
             let url = if receipt.private || receipt.service == "node" {
                 serde_json::Value::Null
             } else {
-                serde_json::Value::String(format!("https://ipfs.io/ipfs/{}", receipt.cid))
+                serde_json::Value::String(gateway_url("ipfs", &receipt.cid))
             };
             Response::json(
                 serde_json::json!({
@@ -1505,6 +2118,116 @@ fn mutation_publish_site(mem: &MemCli, options: &GuiOptions, body: &str) -> Resp
     }
 }
 
+fn domain_setup_request_from_value(
+    value: &serde_json::Value,
+) -> Result<concierge_core::DomainSetupRequest, Response> {
+    let domain = body_str(value, "domain")?.trim().to_string();
+    let platform = value
+        .get("platform")
+        .and_then(|item| item.as_str())
+        .unwrap_or("ipfs")
+        .trim()
+        .to_string();
+    let domain_provider = value
+        .get("domain_provider")
+        .or_else(|| value.get("provider"))
+        .and_then(|item| item.as_str())
+        .filter(|item| !item.trim().is_empty())
+        .map(|item| item.trim().to_string());
+    let site_name = value
+        .get("site_name")
+        .or_else(|| value.get("name"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let target_url = value
+        .get("target_url")
+        .or_else(|| value.get("url"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mode = match value
+        .get("mode")
+        .and_then(|item| item.as_str())
+        .map(concierge_core::DomainHostMode::parse)
+        .transpose()
+    {
+        Ok(mode) => mode.unwrap_or_default(),
+        Err(error) => return Err(Response::bad_request(&error)),
+    };
+    Ok(concierge_core::DomainSetupRequest {
+        domain,
+        platform,
+        domain_provider,
+        site_name,
+        target_url,
+        mode,
+        ipns_name: value
+            .get("ipns_name")
+            .or_else(|| value.get("ipns"))
+            .and_then(|item| item.as_str())
+            .filter(|item| !item.trim().is_empty())
+            .map(|item| item.trim().to_string()),
+        cid: value
+            .get("cid")
+            .and_then(|item| item.as_str())
+            .filter(|item| !item.trim().is_empty())
+            .map(|item| item.trim().to_string()),
+    })
+}
+
+fn mutation_domain_plan(mem: &MemCli, options: &GuiOptions, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let request = match domain_setup_request_from_value(&value) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match mem.review_domain_setup(request) {
+        Ok(plan) => match options.cache_domain_review(plan.clone()) {
+            Ok(review_token) => Response::json(
+                serde_json::json!({ "review_token": review_token, "plan": plan }).to_string(),
+            ),
+            Err(error) => Response::error(error.to_string()),
+        },
+        Err(error) => Response::bad_request(&error.to_string()),
+    }
+}
+
+fn mutation_domain_apply(mem: &MemCli, options: &GuiOptions, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let review_token = match body_str(&value, "review_token") {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
+    let password = match body_str(&value, "password") {
+        Ok(password) => password,
+        Err(response) => return response,
+    };
+    if value.get("acknowledge_dns").and_then(|item| item.as_bool()) != Some(true) {
+        return Response::bad_request(
+            "custom domain setup requires acknowledging DNS and hosting changes",
+        );
+    }
+    let Some(reviewed) = options.reviewed_domain_setup(review_token) else {
+        return Response::bad_request("domain setup review token is missing or expired");
+    };
+    match mem.apply_domain_setup(&reviewed, password) {
+        Ok(result) => {
+            options.discard_review(review_token);
+            Response::json(serde_json::json!({ "ok": true, "result": result }).to_string())
+        }
+        Err(error) => mutation_error(&error),
+    }
+}
+
 /// `/api/site/checkpoint/save`: snapshot the current Studio draft as a checkpoint
 /// at any time — no publish, no egress. Content-addresses the HTML (a real CID, in
 /// Records), and stores a reopen-to-edit snapshot in the Studio checkpoint list.
@@ -1572,6 +2295,7 @@ pub(super) fn profile_json(mem: &MemCli) -> CoreResult<String> {
 fn mutation_compact(mem: &MemCli, options: &GuiOptions) -> Response {
     match mem.gc(&concierge_core::GcPolicy {
         keep_checkpoints: None,
+        sweep_fresh: false,
     }) {
         Ok(report) => {
             options.log(
@@ -2194,7 +2918,7 @@ fn import_binding_name(path: &std::path::Path) -> String {
 /// makes whole repos and large media practical (no browser upload). A single
 /// `.jsonl`/`.ndjson` file is treated as a harness session stream; anything else
 /// is stored as content-addressed blobs under a walkable `ingest_run` root.
-fn mutation_ingest_path(mem: &MemCli, body: &str) -> Response {
+fn mutation_ingest_path(mem: &MemCli, options: &GuiOptions, body: &str) -> Response {
     let value = match parse_body(body) {
         Ok(value) => value,
         Err(response) => return response,
@@ -2213,68 +2937,7 @@ fn mutation_ingest_path(mem: &MemCli, body: &str) -> Response {
     };
 
     if meta.is_dir() {
-        let mut acc = PathIngest::default();
-        let scanner = match mem.active_yara_scanner() {
-            Ok(scanner) => scanner,
-            Err(error) => return mutation_error(&error),
-        };
-        if let Err(error) = walk_dir(mem, &scanner, &path, &path, &mut acc) {
-            return mutation_error(&error);
-        }
-        if acc.entries.is_empty() {
-            return Response::bad_request(&format!(
-                "no ingestible files under {raw} ({} ignored)",
-                acc.ignored
-            ));
-        }
-        let manifest_fields = serde_json::json!({ "root_path": raw, "entries": acc.entries });
-        let manifest = match mem.put_node(&Node {
-            kind: "directory_manifest".to_string(),
-            fields_json: manifest_fields.to_string(),
-        }) {
-            Ok(cid) => cid,
-            Err(error) => return mutation_error(&error),
-        };
-        let manifest_link = match cid_link(&manifest) {
-            Ok(link) => link,
-            Err(error) => return mutation_error(&error),
-        };
-        let run_fields = serde_json::json!({
-            "source_path": raw,
-            "manifest": manifest_link,
-            "file_count": acc.files as u64,
-            "byte_count": acc.bytes,
-            "ignored_count": acc.ignored as u64,
-            "plugin_records": 0,
-            "plugin_failures": 0,
-            "per_file_plugin_records": {},
-            "per_file_plugin_failures": {},
-        });
-        let run = match mem.put_node(&Node {
-            kind: "ingest_run".to_string(),
-            fields_json: run_fields.to_string(),
-        }) {
-            Ok(cid) => cid,
-            Err(error) => return mutation_error(&error),
-        };
-        let name = import_binding_name(&path);
-        if let Err(error) = mem.bind(&name, &run) {
-            return mutation_error(&error);
-        }
-        let preview = ingest_preview(&path, raw);
-        let linked = mem
-            .outbound_links(&run)
-            .map(|l| !l.is_empty())
-            .unwrap_or(false);
-        return Response::json(
-            serde_json::json!({
-                "ok": true, "kind": "folder", "root": run.0, "name": name,
-                "files": acc.files, "bytes": acc.bytes,
-                "ignored": acc.ignored, "ignored_examples": acc.ignored_examples,
-                "records": [appended_record(&run, "ingest_run", &preview, linked, &name)],
-            })
-            .to_string(),
-        );
+        return ingest_folder_path(mem, &path, raw);
     }
 
     // Single file. A JSONL/NDJSON file is a harness session stream.
@@ -2284,26 +2947,111 @@ fn mutation_ingest_path(mem: &MemCli, body: &str) -> Response {
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "jsonl" || ext == "ndjson" {
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) => return Response::bad_request(&format!("cannot open {raw}: {error}")),
-        };
-        let base_dir = path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let report = concierge_adapter_jsonl::ingest(std::io::BufReader::new(file), mem, &base_dir);
-        return Response::json(
-            serde_json::json!({
-                "ok": true, "kind": "session",
-                "events": report.events, "nodes_written": report.nodes_written,
-                "names_bound": report.names_bound, "checkpoints": report.checkpoints,
-                "skipped": report.skipped.len(),
-            })
-            .to_string(),
-        );
+        return ingest_session_path(mem, options, &path, raw);
     }
+    ingest_file_path(mem, &path, raw)
+}
 
+/// A folder: every ingestible file under it, under one walkable `ingest_run` root.
+fn ingest_folder_path(mem: &MemCli, path: &std::path::Path, raw: &str) -> Response {
+    let mut acc = PathIngest::default();
+    let scanner = match mem.active_yara_scanner() {
+        Ok(scanner) => scanner,
+        Err(error) => return mutation_error(&error),
+    };
+    if let Err(error) = walk_dir(mem, &scanner, path, path, &mut acc) {
+        return mutation_error(&error);
+    }
+    if acc.entries.is_empty() {
+        return Response::bad_request(&format!(
+            "no ingestible files under {raw} ({} ignored)",
+            acc.ignored
+        ));
+    }
+    let manifest_fields = serde_json::json!({ "root_path": raw, "entries": acc.entries });
+    let manifest = match mem.put_node(&Node {
+        kind: "directory_manifest".to_string(),
+        fields_json: manifest_fields.to_string(),
+    }) {
+        Ok(cid) => cid,
+        Err(error) => return mutation_error(&error),
+    };
+    let manifest_link = match cid_link(&manifest) {
+        Ok(link) => link,
+        Err(error) => return mutation_error(&error),
+    };
+    let run_fields = serde_json::json!({
+        "source_path": raw,
+        "manifest": manifest_link,
+        "file_count": acc.files as u64,
+        "byte_count": acc.bytes,
+        "ignored_count": acc.ignored as u64,
+        "plugin_records": 0,
+        "plugin_failures": 0,
+        "per_file_plugin_records": {},
+        "per_file_plugin_failures": {},
+    });
+    let run = match mem.put_node(&Node {
+        kind: "ingest_run".to_string(),
+        fields_json: run_fields.to_string(),
+    }) {
+        Ok(cid) => cid,
+        Err(error) => return mutation_error(&error),
+    };
+    let name = import_binding_name(path);
+    if let Err(error) = mem.bind(&name, &run) {
+        return mutation_error(&error);
+    }
+    let preview = ingest_preview(path, raw);
+    let linked = mem
+        .outbound_links(&run)
+        .map(|l| !l.is_empty())
+        .unwrap_or(false);
+    Response::json(
+        serde_json::json!({
+            "ok": true, "kind": "folder", "root": run.0, "name": name,
+            "files": acc.files, "bytes": acc.bytes,
+            "ignored": acc.ignored, "ignored_examples": acc.ignored_examples,
+            "records": [appended_record(&run, "ingest_run", &preview, linked, &name)],
+        })
+        .to_string(),
+    )
+}
+
+/// A `.jsonl`/`.ndjson` file: a harness session stream.
+fn ingest_session_path(
+    mem: &MemCli,
+    options: &GuiOptions,
+    path: &std::path::Path,
+    raw: &str,
+) -> Response {
+    let base_dir = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) => return Response::bad_request(&format!("cannot read {raw}: {error}")),
+    };
+    let report = concierge_adapter_jsonl::ingest(
+        std::io::BufReader::new(content.as_bytes()),
+        mem,
+        &base_dir,
+    );
+    emit_homestead_events_from_jsonl(options, &content);
+    Response::json(
+        serde_json::json!({
+            "ok": true, "kind": "session",
+            "events": report.events, "nodes_written": report.nodes_written,
+            "names_bound": report.names_bound, "checkpoints": report.checkpoints,
+            "skipped": report.skipped.len(),
+        })
+        .to_string(),
+    )
+}
+
+/// Any other single file: stored as a content-addressed blob and bound to a name.
+fn ingest_file_path(mem: &MemCli, path: &std::path::Path, raw: &str) -> Response {
     let rel = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -2313,7 +3061,7 @@ fn mutation_ingest_path(mem: &MemCli, body: &str) -> Response {
         Ok(scanner) => scanner,
         Err(error) => return mutation_error(&error),
     };
-    let file_ref = match ingest_one_file(mem, &scanner, &path, &rel, &mut acc) {
+    let file_ref = match ingest_one_file(mem, &scanner, path, &rel, &mut acc) {
         Ok(Some(cid)) => cid,
         Ok(None) => {
             return Response::bad_request(&format!(
@@ -2326,11 +3074,11 @@ fn mutation_ingest_path(mem: &MemCli, body: &str) -> Response {
         }
         Err(error) => return mutation_error(&error),
     };
-    let name = import_binding_name(&path);
+    let name = import_binding_name(path);
     if let Err(error) = mem.bind(&name, &file_ref) {
         return mutation_error(&error);
     }
-    let preview = ingest_preview(&path, raw);
+    let preview = ingest_preview(path, raw);
     let linked = mem
         .outbound_links(&file_ref)
         .map(|l| !l.is_empty())
@@ -2370,6 +3118,7 @@ fn mutation_ingest(mem: &MemCli, options: &GuiOptions, body: &str) -> Response {
         mem,
         &base_dir,
     );
+    emit_homestead_events_from_jsonl(options, content);
     Response::json(
         serde_json::json!({
             "ok": true,
@@ -2383,6 +3132,27 @@ fn mutation_ingest(mem: &MemCli, options: &GuiOptions, body: &str) -> Response {
         })
         .to_string(),
     )
+}
+
+fn emit_homestead_events_from_jsonl(options: &GuiOptions, content: &str) {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(env) = concierge_adapter_jsonl::parse_line(line) else {
+            continue;
+        };
+        let event = env.event;
+        if matches!(
+            &event,
+            concierge_core::event::Event::ToolCallStarted { .. }
+                | concierge_core::event::Event::ToolCallFinished { .. }
+                | concierge_core::event::Event::ModelResponse { .. }
+        ) {
+            options.emit_homestead_event(event);
+        }
+    }
 }
 
 fn mutation_lock(mem: &MemCli, body: &str) -> Response {

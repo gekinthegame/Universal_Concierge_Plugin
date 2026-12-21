@@ -1,5 +1,12 @@
 [workspace]
 resolver = "2"
+# Nested folders that carry their own Cargo workspace (a local path-dep source like
+# turbovec, and reference material) — kept out of this workspace so cargo resolves them
+# via their own roots rather than trying to absorb them.
+exclude = [
+    "turbovec-main",
+    "DiskANN-main",
+]
 members = [
     "crates/core",
     "crates/mem",
@@ -17,6 +24,7 @@ members = [
     "crates/cli",
     "crates/kernel",
     "crates/kernel-client",
+    "crates/resident",
     "crates/routes",
     "crates/adapter-antigravity",
     "crates/adapter-openclaw",
@@ -24,10 +32,11 @@ members = [
     "crates/adapter-cursor",
     "crates/adapter-opendevin",
     "crates/adapter-copilot",
+    "crates/adapter-claude-app",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.4-windows.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/gekinthegame/Universal_Concierge_Plugin"

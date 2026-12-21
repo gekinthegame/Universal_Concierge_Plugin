@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use concierge_core::deploy::SiteDeployPlan;
+use concierge_core::domain::DomainSetupPlan;
 #[cfg(test)]
 use concierge_core::CidOrName;
 use concierge_core::{
-    verify_capability, verify_membership, Cid, CoreBinding, EgressOperation, EgressPlan, Error,
-    MemCli, PrivateSharePlan, Result as CoreResult, UserId,
+    event::Event as CoreEvent, verify_capability, verify_membership, Cid, CoreBinding,
+    EgressOperation, EgressPlan, Error, MemCli, PrivateSharePlan, Result as CoreResult, UserId,
 };
 use concierge_net::{
     ed25519_hex_from_peer_id, peer_id_from_ed25519_hex, peer_id_in, store_provider, ConciergeNode,
@@ -31,43 +32,55 @@ use concierge_net::{
 use rand_core::{OsRng, RngCore};
 
 mod canvas;
+mod chat_node;
+mod gate;
 mod geoip;
 mod mutations;
+mod office;
+mod office_progress;
 mod read_routes;
 mod server;
+
+use chat_node::ensure_chat_node;
+use gate::{loopback_gate, ParsedRequest};
 
 #[cfg(test)]
 use canvas::preview_token;
 use canvas::{
-    approved_agent_matches_peer, approved_contact_card_author, canvas_draft_get, canvas_file_get,
-    canvas_files_get, canvas_mtime_get, canvas_preview_serve, canvas_projects_get,
-    canvas_signal_get, canvas_videos_get, mutation_canvas_delete, mutation_canvas_new,
-    mutation_canvas_open, mutation_canvas_pwa, mutation_canvas_signal, mutation_canvas_snapshot,
-    mutation_canvas_write, mutation_save_checkpoint, parse_canvas_signal, parse_contact_card,
-    queue_canvas_signal, record_site_checkpoint, site_checkpoint_response, site_checkpoints_json,
+    approved_agent_matches_peer, approved_contact_card_author, atlas_json, canvas_draft_get,
+    canvas_file_get, canvas_fileb64_get, canvas_files_get, canvas_mtime_get, canvas_preview_serve,
+    canvas_projects_get, canvas_signal_get, canvas_videos_get, homestead_presence_get,
+    mutation_canvas_delete, mutation_canvas_new, mutation_canvas_open, mutation_canvas_pwa,
+    mutation_canvas_signal, mutation_canvas_snapshot, mutation_canvas_write,
+    mutation_homestead_presence, mutation_save_checkpoint, parse_canvas_signal, parse_contact_card,
+    parse_presence, queue_canvas_signal, record_site_checkpoint, site_checkpoint_response,
+    site_checkpoints_json,
 };
 #[cfg(test)]
 use concierge_routes::node_and_links_from_record;
 use concierge_routes::session_of;
 use concierge_routes::PrivacyOverlay;
 use mutations::{
-    body_str, contacts_json, deploy_status_json, handle_mutation, mcp_status_json,
-    oauth_status_json, parse_body, pin_status_json, profile_json, reachability_json, requests_json,
-    sites_json, valid_site_name, wallet_json, wallet_proposals_json, youtube_receipts_json,
-    youtube_status_json, youtube_upload_status_json,
+    body_str, contacts_json, deploy_status_json, domain_providers_json, domain_status_json,
+    mcp_status_json, oauth_status_json, parse_body, pin_status_json, profile_json,
+    reachability_json, requests_json, sites_json, valid_site_name, wallet_json,
+    wallet_proposals_json, youtube_receipts_json, youtube_status_json, youtube_upload_status_json,
 };
 use read_routes::{
     activity_response, blob_response, checkpoints_response, egress_plan_response, graph_response,
+    homestead_desk_response, homestead_events_response, homestead_forge_response,
+    homestead_lands_response, homestead_residents_response, homestead_workspace_response,
     hot_pins_response, me_response, meta_response, names_response, network_json, peers_response,
     privacy_response, record_response, resolve_response, rooms_json, search_response,
     stats_response, thread_response,
 };
 use server::{
     aider_ingest, aider_status_json, antigravity_ingest, antigravity_status_json,
-    claude_code_ingest, claude_code_status_json, cline_ingest, cline_status_json, codex_ingest,
-    codex_status_json, continue_ingest, continue_status_json, copilot_ingest, copilot_status_json,
-    cursor_ingest, cursor_status_json, gemini_ingest, gemini_status_json, mutation_aider_attach,
-    mutation_antigravity_attach, mutation_claude_code_attach, mutation_cline_attach,
+    claude_app_ingest, claude_code_ingest, claude_code_status_json, cline_ingest,
+    cline_status_json, codex_ingest, codex_status_json, continue_ingest, continue_status_json,
+    copilot_ingest, copilot_status_json, cursor_ingest, cursor_status_json, gemini_ingest,
+    gemini_status_json, mutation_aider_attach, mutation_antigravity_attach,
+    mutation_claude_app_attach, mutation_claude_code_attach, mutation_cline_attach,
     mutation_codex_attach, mutation_continue_attach, mutation_copilot_attach,
     mutation_cursor_attach, mutation_gemini_attach, mutation_openclaw_attach,
     mutation_opendevin_attach, mutation_sidekick, openclaw_ingest, openclaw_status_json,
@@ -88,6 +101,14 @@ const APP_CSS: &str = include_str!("app.css");
 const APP_JS: &str = include_str!("app.js");
 const WALLET_JS: &str = include_str!("wallet.js");
 const STUDIO_JS: &str = include_str!("studio.js");
+/// The desk chat window (`/desk?name=<resident>`): its own page so it can live in its own
+/// browser window, open while the user works in any tab.
+const DESK_HTML: &str = include_str!("desk.html");
+// Vendored engine assets, served locally so "zero-install" holds. Lands bundle their own
+// engine copy; these stay available for any land HTML that links them directly. (Babylon
+// reuses the copy already embedded for the Studio Game/3D scaffold.)
+const PHASER_JS: &[u8] = include_bytes!("engines/phaser.min.js");
+const CHARACTER_CONTROLLER_JS: &[u8] = include_bytes!("engines/CharacterController.js");
 const WORLDMAP_JSON: &str = include_str!("worldmap.json");
 const BRAIN_PNG: &[u8] = include_bytes!("brain.png");
 const LOGO_PNG: &[u8] = include_bytes!("logo.png");
@@ -189,6 +210,15 @@ impl std::fmt::Debug for ChatNode {
     }
 }
 
+/// Every POST the window takes, once it has passed the gate: the owner's Office
+/// routes are the Office's own, and the rest are the window's mutations.
+fn handle_mutation(mem: &MemCli, options: &GuiOptions, path: &str, body: &str) -> Response {
+    if path.starts_with("/api/coord/owner/") {
+        return office::owner_post(mem, options, path, body);
+    }
+    mutations::handle_mutation(mem, options, path, body)
+}
+
 /// Display-only details supplied by the harness or manual GUI command, plus the
 /// per-process CSRF token that gates privacy mutations. The token is empty by
 /// default (mutations disabled); `serve_with_options` fills it with a fresh
@@ -210,17 +240,29 @@ pub struct GuiOptions {
     /// peers' signals arrive over the libp2p DM channel and land here too. The
     /// canvas *content* never touches this — it flows peer-to-peer over WebRTC.
     canvas: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
+    /// Live multiplayer presence beacons per land: `land -> (agentId -> latest beacon)`.
+    /// Fed by inbound gossipsub on the land's `presence-<land>` topic and drained by the
+    /// page's poll, so peers viewing the same land see each other's avatars move (map or
+    /// inside a building). Ephemeral — position/identity, never written to the DAG.
+    presence: Arc<Mutex<HashMap<String, HashMap<String, serde_json::Value>>>>,
     /// Live website-builder preview roots: `token -> site source folder`. The
     /// preview iframe loads `/canvas-preview/<token>/…` so a multi-file site (HTML +
     /// CSS + JS + assets) renders with correct relative paths and hot-reloads as the
     /// folder changes. Read-only file serving, fenced to the folder.
     preview_dirs: Arc<Mutex<HashMap<String, std::path::PathBuf>>>,
+    /// The owner's signing key, once the owner has unlocked it in this window
+    /// (HOMESTEAD_OFFICE_PLAN.md, slice 5). It is held in this process's memory
+    /// until the owner locks it or the window ends, and is never written out.
+    owner_signer: Arc<Mutex<Option<concierge_core::OwnerSigner>>>,
     /// The System Console feed: a rolling, monotonic record of what the concierge
     /// actually does in-process — embedder load + indexing + retrieval, every
     /// mutation (publish, sidekick, MCP writes, canvas drafts), chat node lifecycle.
     /// The GUI polls `/api/activity?since=<seq>` and prints it so the user can see
     /// the plugin does what it says (no hidden network or model activity).
     activity: Arc<Mutex<ActivityLog>>,
+    /// Structured event feed for Homestead's reactive renderers. It reuses the
+    /// host-neutral capture event types, so resident animation never parses console text.
+    homestead_events: Arc<Mutex<HomesteadEventLog>>,
 }
 
 /// One line in the System Console feed.
@@ -240,6 +282,21 @@ struct ActivityEntry {
 struct ActivityLog {
     next_seq: u64,
     entries: VecDeque<ActivityEntry>,
+}
+
+/// One structured event in the browser-facing Homestead feed.
+#[derive(Debug, Clone)]
+struct HomesteadEventEntry {
+    seq: u64,
+    ts_unix: u64,
+    event: serde_json::Value,
+}
+
+/// A bounded, monotonic feed of typed kernel/host events for reactive renderers.
+#[derive(Debug, Default)]
+struct HomesteadEventLog {
+    next_seq: u64,
+    entries: VecDeque<HomesteadEventEntry>,
 }
 
 /// Wall-clock seconds since the Unix epoch, for stamping console lines.
@@ -278,6 +335,16 @@ fn atomic_local_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     result
 }
 
+fn homestead_workspace_root(mem: &MemCli) -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CONCIERGE_WORKSPACE")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        return path;
+    }
+    std::env::current_dir().unwrap_or_else(|_| mem.working_dir().to_path_buf())
+}
+
 impl ActivityLog {
     /// Keep roughly the last ten minutes of a busy session on screen.
     const CAP: usize = 500;
@@ -297,6 +364,55 @@ impl ActivityLog {
     }
 }
 
+impl HomesteadEventLog {
+    /// Same cap as the system console; enough for a mounted renderer to catch up,
+    /// bounded for all-day GUI sessions.
+    const CAP: usize = 500;
+
+    fn push(&mut self, event: serde_json::Value) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.push_back(HomesteadEventEntry {
+            seq,
+            ts_unix: now_unix(),
+            event,
+        });
+        while self.entries.len() > Self::CAP {
+            self.entries.pop_front();
+        }
+    }
+}
+
+/// Shape a resident-control command into the renderer event the land animates. Accepts
+/// `{ "role": <str>, "gx": <num>, "gy": <num> }` (walk to a tile) or `{ "role": <str>,
+/// "dx": <num>, "dy": <num> }` (one relative step); returns `None` for a malformed command.
+/// Shared by the HTTP endpoint (`/api/homestead/resident`) and the MCP command-file drain —
+/// both feed the same `resident_goto`/`resident_move` events to the land bridge.
+pub(crate) fn shape_resident_command(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let role = value
+        .get("role")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if role.is_empty() || role.len() > 64 {
+        return None;
+    }
+    let num = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|n| n.is_finite())
+    };
+    if let (Some(gx), Some(gy)) = (num("gx"), num("gy")) {
+        Some(serde_json::json!({ "type": "resident_goto", "role": role, "gx": gx, "gy": gy }))
+    } else if let (Some(dx), Some(dy)) = (num("dx"), num("dy")) {
+        Some(serde_json::json!({ "type": "resident_move", "role": role, "dx": dx, "dy": dy }))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug)]
 struct MutationRateLimiter {
     attempts: VecDeque<Instant>,
@@ -313,6 +429,7 @@ enum CachedReviewPlan {
     Egress(EgressPlan),
     Private(PrivateSharePlan),
     SiteDeploy(SiteDeployPlan),
+    DomainSetup(DomainSetupPlan),
 }
 
 impl MutationRateLimiter {
@@ -346,8 +463,11 @@ impl Default for GuiOptions {
             review_cache: Arc::new(Mutex::new(HashMap::new())),
             chat: Arc::new(Mutex::new(None)),
             canvas: Arc::new(Mutex::new(HashMap::new())),
+            presence: Arc::new(Mutex::new(HashMap::new())),
             preview_dirs: Arc::new(Mutex::new(HashMap::new())),
+            owner_signer: Arc::new(Mutex::new(None)),
             activity: Arc::new(Mutex::new(ActivityLog::default())),
+            homestead_events: Arc::new(Mutex::new(HomesteadEventLog::default())),
         }
     }
 }
@@ -384,6 +504,27 @@ impl GuiOptions {
         }
     }
 
+    /// Emit a typed event to Homestead's renderer-host channel. The event is the
+    /// same capture contract adapters already produce (`type`, plus event fields).
+    fn emit_homestead_event(&self, event: CoreEvent) {
+        let Ok(value) = serde_json::to_value(event) else {
+            return;
+        };
+        if let Ok(mut feed) = self.homestead_events.lock() {
+            feed.push(value);
+        }
+    }
+
+    /// Push an already-shaped renderer event (carrying its own `type` field) to the
+    /// Homestead feed. Used to drive land residents from the host or an agent — e.g.
+    /// `{ "type": "resident_goto", "role": "builder", "gx": 12, "gy": 8 }`, which the
+    /// land's capability bridge animates (see canvas.rs `coworkMoveResident`).
+    fn emit_homestead_event_json(&self, value: serde_json::Value) {
+        if let Ok(mut feed) = self.homestead_events.lock() {
+            feed.push(value);
+        }
+    }
+
     fn cache_review(&self, plan: EgressPlan) -> CoreResult<String> {
         let token = new_csrf_token();
         let mut cache = self
@@ -408,7 +549,9 @@ impl GuiOptions {
         cache.retain(|_, review| review.expires_at > now);
         cache.get(token).and_then(|review| match &review.plan {
             CachedReviewPlan::Egress(plan) => Some(plan.clone()),
-            CachedReviewPlan::Private(_) | CachedReviewPlan::SiteDeploy(_) => None,
+            CachedReviewPlan::Private(_)
+            | CachedReviewPlan::SiteDeploy(_)
+            | CachedReviewPlan::DomainSetup(_) => None,
         })
     }
 
@@ -436,7 +579,9 @@ impl GuiOptions {
         cache.retain(|_, review| review.expires_at > now);
         cache.get(token).and_then(|review| match &review.plan {
             CachedReviewPlan::Private(plan) => Some(plan.clone()),
-            CachedReviewPlan::Egress(_) | CachedReviewPlan::SiteDeploy(_) => None,
+            CachedReviewPlan::Egress(_)
+            | CachedReviewPlan::SiteDeploy(_)
+            | CachedReviewPlan::DomainSetup(_) => None,
         })
     }
 
@@ -464,7 +609,39 @@ impl GuiOptions {
         cache.retain(|_, review| review.expires_at > now);
         cache.get(token).and_then(|review| match &review.plan {
             CachedReviewPlan::SiteDeploy(plan) => Some(plan.clone()),
-            CachedReviewPlan::Egress(_) | CachedReviewPlan::Private(_) => None,
+            CachedReviewPlan::Egress(_)
+            | CachedReviewPlan::Private(_)
+            | CachedReviewPlan::DomainSetup(_) => None,
+        })
+    }
+
+    fn cache_domain_review(&self, plan: DomainSetupPlan) -> CoreResult<String> {
+        let token = new_csrf_token();
+        let mut cache = self
+            .review_cache
+            .lock()
+            .map_err(|_| Error::SecurityPolicy("review cache lock poisoned".to_string()))?;
+        let now = Instant::now();
+        cache.retain(|_, review| review.expires_at > now);
+        cache.insert(
+            token.clone(),
+            CachedReview {
+                plan: CachedReviewPlan::DomainSetup(plan),
+                expires_at: now + REVIEW_TOKEN_TTL,
+            },
+        );
+        Ok(token)
+    }
+
+    fn reviewed_domain_setup(&self, token: &str) -> Option<DomainSetupPlan> {
+        let mut cache = self.review_cache.lock().ok()?;
+        let now = Instant::now();
+        cache.retain(|_, review| review.expires_at > now);
+        cache.get(token).and_then(|review| match &review.plan {
+            CachedReviewPlan::DomainSetup(plan) => Some(plan.clone()),
+            CachedReviewPlan::Egress(_)
+            | CachedReviewPlan::Private(_)
+            | CachedReviewPlan::SiteDeploy(_) => None,
         })
     }
 
@@ -609,8 +786,14 @@ pub fn handle_with_options(
     if let Some(rest) = path.strip_prefix("/canvas-preview/") {
         return canvas_preview_serve(mem, options, rest);
     }
+    if let Some(file) = path.strip_prefix("/office/art/") {
+        return office::office_art(file);
+    }
     match path {
         "/" => Response::html(INDEX_HTML),
+        "/desk" => Response::html(DESK_HTML),
+        "/office" => office::office_page(),
+        "/office_tab.js" => office::office_tab_script(),
         "/app.css" => Response::new(200, "text/css; charset=utf-8", APP_CSS.as_bytes().to_vec()),
         "/app.js" => Response::new(
             200,
@@ -626,6 +809,23 @@ pub fn handle_with_options(
             200,
             "text/javascript; charset=utf-8",
             STUDIO_JS.as_bytes().to_vec(),
+        ),
+        // Local engine assets, served so "zero-install" holds. Lands bundle their own engine
+        // copy, so these are kept available for any land HTML that references them directly.
+        "/engines/phaser.min.js" => Response::new(
+            200,
+            "text/javascript; charset=utf-8",
+            PHASER_JS.to_vec(),
+        ),
+        "/engines/babylon.js" => Response::new(
+            200,
+            "text/javascript; charset=utf-8",
+            canvas::BABYLON_JS.to_vec(),
+        ),
+        "/engines/CharacterController.js" => Response::new(
+            200,
+            "text/javascript; charset=utf-8",
+            CHARACTER_CONTROLLER_JS.to_vec(),
         ),
         "/worldmap.json" => Response::new(
             200,
@@ -646,7 +846,9 @@ pub fn handle_with_options(
         "/api/mcp/status" => to_response(mcp_status_json(mem)),
         "/api/canvas/files" => canvas_files_get(mem, options, query),
         "/api/canvas/file" => canvas_file_get(mem, options, query),
+        "/api/canvas/fileb64" => canvas_fileb64_get(mem, options, query),
         "/api/canvas/projects" => canvas_projects_get(mem),
+        "/api/assets" => canvas::assets_get(mem, query),
         "/api/canvas/mtime" => canvas_mtime_get(mem, options, query),
         "/api/canvas/draft" => canvas_draft_get(mem),
         "/api/canvas/signal" => canvas_signal_get(options, query),
@@ -661,7 +863,21 @@ pub fn handle_with_options(
         "/api/graph" => graph_response(mem, query),
         "/api/stats" => stats_response(mem, options, query),
         "/api/activity" => activity_response(mem, options, query),
+        "/api/homestead/events" => homestead_events_response(mem, options, query),
+        "/api/homestead/presence" => homestead_presence_get(mem, options, query),
+        "/api/homestead/residents" => homestead_residents_response(mem),
+        "/api/homestead/lands" => homestead_lands_response(mem),
+        "/api/homestead/forge" => homestead_forge_response(mem, query),
+        "/api/homestead/desk" => homestead_desk_response(mem, query),
+        "/api/homestead/workspace" => homestead_workspace_response(mem, query),
+        "/api/atlas" => atlas_json(mem, options),
         "/api/rooms" => to_response(rooms_json(mem)),
+        "/api/coord/rooms" => to_response(office::coord_rooms_json(mem)),
+        "/api/coord/room" => office::coord_room_response(mem, query),
+        "/api/coord/owner/mail" => to_response(office::owner_mail_json(mem)),
+        "/api/coord/owner/inbox" => office::owner_inbox_response(mem, query),
+        "/api/coord/owner/key" => office::owner_key_response(mem, options),
+        "/api/coord/progress" => office_progress::progress_response(mem),
         "/api/network" => to_response(network_json(mem)),
         "/api/peers" => peers_response(mem, options),
         "/api/hot-pins" => hot_pins_response(mem),
@@ -683,6 +899,8 @@ pub fn handle_with_options(
         "/api/update/status" => to_response(update_status_json(mem)),
         "/api/brain/metrics" => to_response(brain_metrics_json(mem)),
         "/api/deploy/credentials" => to_response(deploy_status_json(mem)),
+        "/api/domain/providers" => to_response(domain_providers_json()),
+        "/api/domain/status" => to_response(domain_status_json(mem, query)),
         "/api/deploy/cloudflare/oauth-status" => Response::json(oauth_status_json("cloudflare")),
         "/api/deploy/firebase/oauth-status" => Response::json(oauth_status_json("firebase")),
         "/api/youtube/status" => to_response(youtube_status_json(mem)),
@@ -770,342 +988,6 @@ fn known_rooms(mem: &MemCli) -> Vec<String> {
     rooms.into_iter().collect()
 }
 
-/// Lazily spawn the libp2p chat node (idempotent). The node's key is the
-/// install's AgentID, so its PeerID is the user's username; it listens on an
-/// ephemeral port, joins mDNS (LAN) + the public DHT (global) for discovery, and
-/// a background task drains inbound gossipsub messages into the store via
-/// [`MemCli::accept_message`]. Best-effort: a failure to start is surfaced to the
-/// caller but never panics the request.
-fn ensure_chat_node(mem: &MemCli, options: &GuiOptions) -> Result<(), String> {
-    let mut guard = options
-        .chat
-        .lock()
-        .map_err(|_| "chat node lock poisoned".to_string())?;
-    if guard.is_some() {
-        return Ok(());
-    }
-    let identity = mem.identity().map_err(|e| e.to_string())?;
-    let secret = identity.secret_bytes();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("chat runtime: {e}"))?;
-    let provider = store_provider(Arc::new(mem.clone()));
-    // Network/rendezvous settings come from config (survives a GUI relaunch), with
-    // the env vars as an override for power users / ephemeral testing.
-    let net_cfg = mem.config().map(|c| c.network).unwrap_or_default();
-    let mut node_config = NodeConfig::default();
-    // Opt-in: designate this always-on node as the shared rendezvous point, so other
-    // Concierges can register + discover each other under the "concierge" namespace.
-    if net_cfg.rendezvous_server || std::env::var("CONCIERGE_RENDEZVOUS_SERVER").is_ok() {
-        node_config.rendezvous_point = true;
-    }
-    let (node, mut events) = {
-        // `spawn_with_provider` calls `tokio::spawn` internally, so it must run
-        // inside the runtime context.
-        let _enter = runtime.enter();
-        ConciergeNode::spawn_with_provider(secret, node_config.clone(), provider)?
-    };
-    // Listen on TCP and QUIC (UDP). QUIC avoids the TCP port-reuse collision when
-    // two nodes share a host and traverses NAT better. A rendezvous point needs a
-    // STABLE address, so let the operator pin the port via CONCIERGE_LISTEN_PORT
-    // (ordinary nodes stay on an ephemeral port, which is fine).
-    let listen_addrs: Vec<String> = match std::env::var("CONCIERGE_LISTEN_PORT")
-        .ok()
-        .and_then(|p| p.trim().parse::<u16>().ok())
-        .or(Some(net_cfg.listen_port).filter(|p| *p != 0))
-    {
-        Some(port) => vec![
-            format!("/ip4/0.0.0.0/tcp/{port}"),
-            format!("/ip4/0.0.0.0/udp/{port}/quic-v1"),
-        ],
-        None => vec![
-            "/ip4/0.0.0.0/tcp/0".to_string(),
-            "/ip4/0.0.0.0/udp/0/quic-v1".to_string(),
-        ],
-    };
-    for listen in &listen_addrs {
-        if let Ok(addr) = listen.parse::<Multiaddr>() {
-            let _ = node.listen(addr);
-        }
-    }
-    // If a rendezvous point is configured, dial it and keep registering + discovering
-    // under the "concierge" namespace so Concierge nodes find each other beyond the LAN
-    // (they render as brains on the map). Rendezvous results are point-in-time, so we
-    // refresh on an interval; re-dial each pass in case the connection dropped.
-    if let Some(addr) = std::env::var("CONCIERGE_RENDEZVOUS")
-        .ok()
-        .or_else(|| Some(net_cfg.rendezvous.clone()).filter(|s| !s.trim().is_empty()))
-        .and_then(|s| s.trim().parse::<Multiaddr>().ok())
-    {
-        if let Some(point) = peer_id_in(&addr) {
-            let rdv_node = node.clone();
-            runtime.spawn(async move {
-                let _ = rdv_node.dial(addr.clone());
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                loop {
-                    let _ = rdv_node.dial(addr.clone());
-                    let _ = rdv_node.register_rendezvous(point, "concierge");
-                    let _ = rdv_node.discover_rendezvous(point, "concierge");
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                }
-            });
-        }
-    }
-    for room in known_rooms(mem) {
-        let _ = node.subscribe(&room);
-    }
-    let agent_id = identity.agent_id().0;
-    let peer_id = node.peer_id.to_string();
-    let addrs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    // The map starts empty and fills only with peers we genuinely discover or connect
-    // to (mDNS, the DHT routing table, rendezvous) — no synthetic seeds.
-    let peers: Arc<Mutex<std::collections::BTreeMap<String, PeerInfo>>> =
-        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
-
-    // Drain inbound network events into the store. A received message is a signed
-    // envelope (verified by `accept_message`); a `Listening` event records a
-    // dialable address for `/api/me`.
-    let drain_mem = mem.clone();
-    let drain_addrs = addrs.clone();
-    let drain_peers = peers.clone();
-    let drain_canvas = options.canvas.clone();
-    let drain_activity = options.activity.clone();
-    let drain_node = node.clone();
-    runtime.spawn(async move {
-        // Upsert a peer into the discovery map, preserving the strongest known state
-        // (a live connection outranks a bare discovery; a direct link outranks relayed).
-        let touch_peer = |id: String,
-                          status: &'static str,
-                          source: &str,
-                          relayed: bool,
-                          addresses: Vec<String>| {
-            if let Ok(mut map) = drain_peers.lock() {
-                let now = now_unix();
-                let entry = map.entry(id.clone()).or_insert_with(|| PeerInfo {
-                    peer_id: id,
-                    status: "discovered",
-                    source: source.to_string(),
-                    relayed: true,
-                    addresses: Vec::new(),
-                    last_seen: now,
-                    is_concierge: false,
-                });
-                if status == "connected" || entry.status != "connected" {
-                    entry.status = status;
-                }
-                if !source.is_empty() {
-                    entry.source = source.to_string();
-                }
-                if status == "connected" {
-                    entry.relayed = relayed;
-                }
-                if !addresses.is_empty() {
-                    entry.addresses = addresses;
-                }
-                entry.last_seen = now;
-                prune_discovery_peers(&mut map, now);
-            }
-        };
-        while let Some(event) = events.recv().await {
-            match event {
-                // A direct (1:1) message over the concierge-only request-response
-                // protocol. Live-canvas WebRTC signaling rides the same channel — it
-                // is routed to the signaling relay, not a chat thread. Everything else
-                // is consent-gated: only an approved contact's message enters a thread.
-                NodeEvent::DirectMessage {
-                    from_peer,
-                    data,
-                    delivery_id,
-                } => {
-                    let json = String::from_utf8_lossy(&data).into_owned();
-                    let mut accepted = false;
-                    if let Some(signal) = parse_canvas_signal(&json) {
-                        let claimed = signal
-                            .get("from")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("");
-                        if approved_agent_matches_peer(&drain_mem, claimed, &from_peer) {
-                            if let Ok(mut store) = drain_canvas.lock() {
-                                accepted = queue_canvas_signal(&mut store, signal);
-                            }
-                        }
-                    } else if let Some(card_json) = parse_contact_card(&json) {
-                        // A peer's signed contact card (Layer 2) — verify + cache.
-                        if let Some(aid) =
-                            approved_contact_card_author(&drain_mem, &card_json, &from_peer)
-                        {
-                            if drain_mem.import_card(&card_json).is_ok() {
-                                accepted = true;
-                                if let Ok(mut feed) = drain_activity.lock() {
-                                    feed.push(
-                                        "ev",
-                                        format!(
-                                            "received a contact card · {}…",
-                                            &aid[..aid.len().min(10)]
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                    } else if drain_mem.receive_message(&json).is_ok() {
-                        accepted = true;
-                        if let Ok(mut feed) = drain_activity.lock() {
-                            feed.push(
-                                "ev",
-                                "received a private message from an approved contact".into(),
-                            );
-                        }
-                    }
-                    let _ = drain_node.acknowledge_dm(delivery_id, accepted);
-                }
-                // A group-room message over gossipsub — same consent gate.
-                NodeEvent::Message { data, .. } => {
-                    let json = String::from_utf8_lossy(&data).into_owned();
-                    if drain_mem.receive_message(&json).is_ok() {
-                        if let Ok(mut feed) = drain_activity.lock() {
-                            feed.push("ev", "received a room message".into());
-                        }
-                    }
-                }
-                // A peer acked a direct message — clear it from the retry outbox.
-                NodeEvent::DirectMessageDelivered { message_id, .. } => {
-                    let _ = drain_mem.mark_outbound_delivered(&message_id);
-                }
-                NodeEvent::Listening(addr) => {
-                    if let Ok(mut list) = drain_addrs.lock() {
-                        if !list.contains(&addr) {
-                            list.push(addr);
-                        }
-                    }
-                }
-                // A peer observed us at this address (our public IP). Record it so the
-                // map can geo-locate THIS node — listen addrs alone are LAN/loopback.
-                NodeEvent::ExternalAddressAdded { address } => {
-                    if let Ok(mut list) = drain_addrs.lock() {
-                        if !list.contains(&address) {
-                            list.push(address);
-                        }
-                    }
-                }
-                // ── Discovery-map signals ──
-                NodeEvent::ConnectionEstablished {
-                    peer_id,
-                    relayed,
-                    address,
-                } => {
-                    let source = if relayed { "relay" } else { "lan/direct" };
-                    // Keep the connection's remote multiaddr: for a direct internet
-                    // connection it carries the peer's real public IP, which geo-locates
-                    // it on the map (relay-circuit addresses just won't resolve).
-                    touch_peer(peer_id, "connected", source, relayed, vec![address]);
-                }
-                NodeEvent::DirectConnectionUpgrade {
-                    peer_id,
-                    succeeded: true,
-                    ..
-                } => touch_peer(peer_id, "connected", "lan/direct", false, Vec::new()),
-                NodeEvent::DirectConnectionUpgrade { .. } => {}
-                NodeEvent::RendezvousDiscovered { peer_id, addresses } => {
-                    touch_peer(peer_id, "discovered", "rendezvous", true, addresses);
-                }
-                NodeEvent::PeerRouted { peer_id, addresses } => {
-                    touch_peer(peer_id, "discovered", "dht", true, addresses);
-                }
-                NodeEvent::PeerDiscovered {
-                    peer_id,
-                    source,
-                    addresses,
-                } => {
-                    touch_peer(peer_id, "discovered", source, false, addresses);
-                }
-                // Identify told us what the peer runs. Mark fellow Concierges (by
-                // protocol version) so the map draws them as brains, whatever channel
-                // first surfaced them. Never downgrades a peer already known to be one.
-                NodeEvent::PeerIdentified {
-                    peer_id,
-                    protocol_version,
-                    ..
-                } => {
-                    let is_concierge = protocol_version == CONCIERGE_PROTOCOL_VERSION;
-                    if let Ok(mut map) = drain_peers.lock() {
-                        let now = now_unix();
-                        let entry = map.entry(peer_id.clone()).or_insert_with(|| PeerInfo {
-                            peer_id,
-                            status: "discovered",
-                            source: "identify".to_string(),
-                            relayed: true,
-                            addresses: Vec::new(),
-                            last_seen: now,
-                            is_concierge: false,
-                        });
-                        entry.last_seen = now;
-                        if is_concierge {
-                            entry.is_concierge = true;
-                        }
-                        prune_discovery_peers(&mut map, now);
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
-
-    // Store-and-forward retry: every 30s re-send each undelivered direct message
-    // (and on startup, flushing anything queued in a previous session). The
-    // recipient de-dupes by signature, and the delivery ack clears the entry, so
-    // a message sent while the peer was offline lands once they come online.
-    let retry_mem = mem.clone();
-    let retry_opts = options.clone();
-    runtime.spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
-        loop {
-            tick.tick().await;
-            // Store-and-forward retry for undelivered DMs.
-            let pending = retry_mem.pending_outbound().unwrap_or_default();
-            // Best-effort contact-card sync: share my signed card with each approved
-            // contact (Layer 2, no Kubo needed). Re-tried each tick so it lands once
-            // a peer is online; import on the other side is idempotent.
-            let card_env = retry_mem.my_card().ok().map(|card| {
-                serde_json::json!({ "type": "contact-card", "card": card }).to_string()
-            });
-            let contacts = retry_mem.approved_contacts().unwrap_or_default();
-            if let Ok(guard) = retry_opts.chat.lock() {
-                if let Some(chat) = guard.as_ref() {
-                    for (_id, recipient, envelope) in pending {
-                        if let Some(peer) = peer_id_from_ed25519_hex(&recipient) {
-                            let _ = chat.node.find_peer(peer);
-                            let _ = chat.node.send_dm(peer, envelope.into_bytes());
-                        }
-                    }
-                    if let Some(env) = &card_env {
-                        for recipient in &contacts {
-                            if let Some(peer) = peer_id_from_ed25519_hex(recipient) {
-                                let _ = chat.node.find_peer(peer);
-                                let _ = chat.node.send_dm(peer, env.clone().into_bytes());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    options.log(
-        "ok",
-        "peer messaging node online · listening for approved-contact messages",
-    );
-    *guard = Some(ChatNode {
-        _runtime: runtime,
-        node,
-        agent_id,
-        peer_id,
-        addrs,
-        peers,
-    });
-    Ok(())
-}
-
 /// `/api/peers`: the live network-discovery map data — this node + every peer it
 /// has discovered or connected to. Brings the chat node online (so discovery is
 /// actually running) before reading the registry. Discovered-but-stale peers
@@ -1114,111 +996,6 @@ fn parse_query(query: &str) -> HashMap<String, String> {
     url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Phase D - privacy mutations behind the loopback security gate.
-// ---------------------------------------------------------------------------
-
-/// The minimal request facts the gate and mutation router need.
-struct ParsedRequest {
-    method: String,
-    target: String,
-    headers: HashMap<String, String>,
-    body: String,
-}
-
-impl ParsedRequest {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).map(String::as_str)
-    }
-}
-
-fn loopback_authority(authority: &str) -> Option<(String, u16)> {
-    let parsed = url::Url::parse(&format!("http://{authority}")).ok()?;
-    if parsed.username() != ""
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    let host = parsed
-        .host_str()?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return None;
-    }
-    Some((host, parsed.port_or_known_default()?))
-}
-
-fn loopback_origin_authority(origin: &str) -> Option<(String, u16)> {
-    let parsed = url::Url::parse(origin).ok()?;
-    if parsed.scheme() != "http"
-        || parsed.username() != ""
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    let host = parsed
-        .host_str()?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return None;
-    }
-    Some((host, parsed.port_or_known_default()?))
-}
-
-/// The loopback security gate. Returns `Some(rejection)` to refuse, `None` to
-/// allow. Reads (`GET`/`HEAD`) need only a loopback `Host` (DNS-rebinding
-/// defense). Mutations (`POST`) additionally require a loopback `Origin` and a
-/// matching CSRF token in a custom header — neither of which a cross-origin page
-/// can supply without a CORS preflight this server never answers.
-fn loopback_gate(request: &ParsedRequest, csrf_token: &str) -> Option<Response> {
-    // HTTP/1.1 requires Host. Fail closed if it is absent or non-loopback.
-    let Some(host) = request.header("host").and_then(loopback_authority) else {
-        return Some(Response::forbidden());
-    };
-    if request.method == "GET" || request.method == "HEAD" {
-        return None;
-    }
-    if request.method != "POST" {
-        return Some(Response::method_not_allowed());
-    }
-    // Mutations require a configured token (empty => mutations disabled).
-    if csrf_token.is_empty() {
-        return Some(Response::forbidden());
-    }
-    if request
-        .header("origin")
-        .and_then(loopback_origin_authority)
-        .as_ref()
-        != Some(&host)
-    {
-        return Some(Response::forbidden());
-    }
-    // Constant-ish comparison is unnecessary here (the token is per-process and
-    // not a long-lived secret), but require an exact match.
-    if request.header("x-csrf-token") != Some(csrf_token) {
-        return Some(Response::forbidden());
-    }
-    if request
-        .header("content-type")
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .is_none_or(|content_type| !content_type.eq_ignore_ascii_case("application/json"))
-    {
-        return Some(Response::unsupported_media_type());
-    }
-    None
 }
 
 #[cfg(test)]

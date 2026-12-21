@@ -36,11 +36,22 @@ pub struct WorkFile {
     pub cid: Cid,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkTokenStats {
+    pub planner_model: String,
+    pub worker_model: String,
+    pub worker_calls: usize,
+    pub worker_prompt_chars: usize,
+    pub worker_output_chars: usize,
+    pub est_tokens_offloaded_to_worker: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkReport {
     pub plan: Cid,
     pub worker_response: Cid,
     pub files: Vec<WorkFile>,
+    pub token_stats: WorkTokenStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -18,6 +18,8 @@ mod capture;
 #[cfg(any(unix, windows))]
 mod node;
 #[cfg(any(unix, windows))]
+mod residents;
+#[cfg(any(unix, windows))]
 mod state;
 
 #[cfg(any(unix, windows))]
@@ -41,6 +43,7 @@ mod daemon {
     use concierge_kernel::protocol::{Request, Response};
     use concierge_kernel::transport::{read_frame, write_frame};
     use concierge_kernel::{lockfile_path, socket_path};
+    use std::collections::BTreeMap;
     use std::io;
     #[cfg(unix)]
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -48,7 +51,9 @@ mod daemon {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::time::{Duration, Instant};
     #[cfg(windows)]
     use uds_windows::{UnixListener, UnixStream};
 
@@ -152,16 +157,119 @@ mod daemon {
     /// lockfile, and exit. The poller is platform-neutral; only the signal source differs.
     fn install_shutdown(state: Arc<KernelState>, sock: PathBuf, lockfile: PathBuf) {
         register_shutdown_signal();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                state.save_index_snapshot();
-                let _ = std::fs::remove_file(&sock);
-                let _ = std::fs::remove_file(&lockfile);
-                std::process::exit(0);
+        register_diag_signal();
+        LazyLock::force(&START); // anchor uptime to process start, not first request
+        std::thread::spawn(move || {
+            let mut warned_stuck = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                // On-demand dump: `kill -USR1 <pid>` flags it; we do the (signal-unsafe)
+                // printing here, off the handler.
+                #[cfg(unix)]
+                if DIAG_DUMP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    dump_inflight("sigusr1");
+                }
+                // Auto-watchdog: a request stuck past STUCK_REQUEST is the wedge we keep
+                // hitting — dump it once (and again only after it clears) so the log names
+                // the offending route without anyone watching.
+                let stuck = INFLIGHT
+                    .lock()
+                    .map(|m| m.values().any(|(_, t)| t.elapsed() >= STUCK_REQUEST))
+                    .unwrap_or(false);
+                if stuck && !warned_stuck {
+                    dump_inflight("watchdog");
+                    warned_stuck = true;
+                } else if !stuck {
+                    warned_stuck = false;
+                }
+                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    state.save_index_snapshot();
+                    let _ = std::fs::remove_file(&sock);
+                    let _ = std::fs::remove_file(&lockfile);
+                    std::process::exit(0);
+                }
             }
         });
     }
+
+    // ── Diagnostics: slow-request log + on-demand/auto in-flight dump ───────────
+    //
+    // Each request runs on its own thread, so one pathological handler (e.g. a stats
+    // scan over a huge store) cannot block others — but it can peg CPU and make the
+    // node feel "stuck". These cheap probes make that visible without attaching a
+    // debugger: every request is timed (slow ones logged), and an in-flight snapshot
+    // can be dumped on demand (`kill -USR1 <pid>`) or automatically once a request has
+    // been running too long — so a recurring wedge self-reports the offending route.
+
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// In-flight requests: `seq -> (path, started)`. Added before dispatch, removed
+    /// after, so a snapshot shows exactly what the daemon is busy with right now.
+    static INFLIGHT: LazyLock<Mutex<BTreeMap<u64, (String, Instant)>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    /// Set by SIGUSR1; the supervisor thread does the (signal-unsafe) printing.
+    #[cfg(unix)]
+    static DIAG_DUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Requests slower than this are logged with their path + duration.
+    const SLOW_REQUEST: Duration = Duration::from_secs(2);
+    /// A request in flight at least this long is treated as wedged and auto-dumped once.
+    const STUCK_REQUEST: Duration = Duration::from_secs(20);
+
+    /// Dispatch one request, recording it as in-flight for its duration (so a concurrent
+    /// dump/watchdog can see it) and logging a warning when it runs long.
+    fn dispatch_timed(state: &KernelState, req: &Request) -> Response {
+        let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        if let Ok(mut map) = INFLIGHT.lock() {
+            map.insert(seq, (req.path.clone(), started));
+        }
+        let response = dispatch(state, req);
+        let elapsed = started.elapsed();
+        if let Ok(mut map) = INFLIGHT.lock() {
+            map.remove(&seq);
+        }
+        if elapsed >= SLOW_REQUEST {
+            eprintln!("kernel: SLOW {} took {} ms", req.path, elapsed.as_millis());
+        }
+        response
+    }
+
+    /// Print uptime plus every in-flight request and how long it has been running.
+    fn dump_inflight(reason: &str) {
+        let uptime = START.elapsed().as_secs();
+        let snapshot: Vec<(String, u128)> = INFLIGHT
+            .lock()
+            .map(|m| {
+                m.values()
+                    .map(|(path, t)| (path.clone(), t.elapsed().as_millis()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "kernel: [diag/{reason}] uptime {uptime}s · {} request(s) in flight",
+            snapshot.len()
+        );
+        for (path, ms) in &snapshot {
+            eprintln!("kernel: [diag/{reason}]   {path} running for {ms} ms");
+        }
+    }
+
+    #[cfg(unix)]
+    extern "C" fn on_diag_signal(_sig: libc::c_int) {
+        DIAG_DUMP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Register SIGUSR1 → in-flight dump. No-op where the signal doesn't exist.
+    #[cfg(unix)]
+    fn register_diag_signal() {
+        unsafe {
+            let handler = on_diag_signal as *const () as libc::sighandler_t;
+            libc::signal(libc::SIGUSR1, handler);
+        }
+    }
+    #[cfg(not(unix))]
+    fn register_diag_signal() {}
 
     // ── Daemon ────────────────────────────────────────────────────────────────
 
@@ -250,7 +358,7 @@ mod daemon {
                 }
             };
             let response = match serde_json::from_slice::<Request>(&frame) {
-                Ok(req) => dispatch(state, &req),
+                Ok(req) => dispatch_timed(state, &req),
                 Err(error) => Response::err(0, format!("bad request: {error}")),
             };
             let bytes = match serde_json::to_vec(&response) {

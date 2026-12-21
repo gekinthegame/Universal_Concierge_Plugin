@@ -1,0 +1,17 @@
+[package]
+name = "concierge-adapter-claude-app"
+description = "Layer 3 — Claude App (Claude Desktop) harness adapter. Discovers and translates Claude Desktop app session logs and configures Concierge MCP server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+concierge-core = { path = "../core" }
+concierge-adapter-jsonl = { path = "../adapter-jsonl" }
+serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+url = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

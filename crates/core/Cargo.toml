@@ -17,6 +17,14 @@ libc = { workspace = true }
 multihash = { workspace = true }
 rand_core = { workspace = true }
 regex = "1.10"
+# The always-on local index (Phase 0): SQLite via rusqlite with the `bundled` feature
+# (compiles SQLite in — no system dependency on any platform). Authoritative for local
+# queries; the content-addressed blockstore stays the canonical source of truth.
+rusqlite = { workspace = true }
+# The compressed vector index (Phase 3): TurboQuant ANN-ish store. Path dep to the local
+# checkout so the build (incl. the Linux OpenBLAS linkage) is under our control. macOS links
+# the system Accelerate framework; Linux needs OpenBLAS available (see sqlite_indexing_plan.md).
+turbovec = { path = "../../turbovec-main/turbovec" }
 # Multi-platform website publishing (GitHub Pages / Netlify / Vercel / Cloudflare /
 # Firebase Hosting).
 reqwest = { version = "0.12", features = ["blocking", "json", "multipart"] }

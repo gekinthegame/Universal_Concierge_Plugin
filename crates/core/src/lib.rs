@@ -25,14 +25,18 @@ pub mod compiler;
 pub mod config;
 pub mod connectors;
 pub mod contacts;
+pub mod coordination;
 pub mod deploy;
 pub mod design;
 pub mod dm_outbox;
+pub mod domain;
 pub mod egress;
 pub mod error;
 pub mod event;
 pub mod git_commit;
+pub mod homestead;
 pub mod identity;
+pub mod index;
 pub mod legibility;
 pub mod membership;
 pub mod merge;
@@ -54,17 +58,21 @@ pub mod site;
 pub mod sites;
 pub mod social;
 pub(crate) mod state;
+pub(crate) mod store_lock;
 pub mod sync;
 pub mod synthesis;
 pub mod update;
+pub mod vector;
 pub mod wallet;
 pub mod youtube;
 
 pub use actor::{verify_actor_certificate, ActorCertificate, ActorError, ACTOR_CERT_VERSION};
 pub use binding::{
-    cid_from_link, cid_link, utc_date, utc_today, Cid, CidOrName, CoreBinding, GcPolicy, GcReport,
-    MemCli, Node, PublishReceipt, Record, StoreStats,
+    cid_from_link, cid_link, mail_notice, utc_date, utc_today, BindExpect, Cid, CidOrName,
+    CoreBinding, GcPolicy, GcReport, MemCli, Node, PublishReceipt, Record, RoomMail, StoreStats,
 };
+pub use binding::{OwnerSigner, MIN_OWNER_PASSPHRASE};
+pub use binding::{TelegramIngress, TelegramSay, TelegramSend};
 pub use brain::{BaselineStatus, BrainMetrics, BrainMetricsProvider, EmbedderStatus, RichMetrics};
 pub use capability::{
     verify_capability, verify_capability_with_logs, Capability, CapabilityError, Namespace,
@@ -78,6 +86,12 @@ pub use config::{
 pub use connectors::{
     federate, ConnectorRegistry, ExternalConnector, ExternalHit, ExternalSource,
     HttpIndexConnector, CONNECTORS_VERSION,
+};
+pub use coordination::{AgentMessage, CoordMessage, MESSAGE_TYPES, NEEDS_OWNER_TYPES};
+pub use domain::{
+    domain_provider_catalog, ChangeAction, DnsRecordChange, DomainApplyResult, DomainHostMode,
+    DomainProviderCapabilities, DomainProviderInfo, DomainSetupPlan, DomainSetupRequest,
+    DomainWarning, ExistingDnsRecord, HostingAction, ManualStep, RegistrarAction, WarningSeverity,
 };
 pub use egress::{
     EgressOperation, EgressPlan, EgressReceipt, LockHit, LockRecord, LockRegistry, SecurityEvent,
@@ -134,8 +148,8 @@ pub use sync::{
     SyncReceipt, HEAD_RECORD_VERSION,
 };
 pub use synthesis::{
-    assemble_thread, record_synthesis, synthesis_candidates, SynthesisCandidate,
-    SYNTHESIS_THRESHOLD,
+    assemble_thread, record_synthesis, record_synthesis_with_rationale, request_resident_synthesis,
+    synthesis_candidates, ResidentSynthesis, SynthesisCandidate, SYNTHESIS_THRESHOLD,
 };
 pub use update::{
     AppUpdateStatus, Freshness, Manifest, RefreshOutcome, ReleaseInfo, RulesChannel, RulesStatus,

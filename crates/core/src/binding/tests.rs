@@ -645,9 +645,16 @@ mod tests {
             })
             .expect("put_node");
 
+        // By default a record just written stays: its writer may be about to name it.
         let report = mem.gc(&GcPolicy::default()).expect("gc");
-        assert_eq!(report.removed, 1);
-        assert_eq!(report.kept, 0);
+        assert_eq!((report.removed, report.kept), (0, 1));
+
+        let policy = GcPolicy {
+            sweep_fresh: true,
+            ..GcPolicy::default()
+        };
+        let report = mem.gc(&policy).expect("gc");
+        assert_eq!((report.removed, report.kept), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1591,6 +1598,141 @@ mod tests {
         assert!(!mem
             .verify_external_site_receipt(&receipt, &changed)
             .unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_stats_is_cached_and_busts_when_the_store_changes() {
+        let dir = temp_workdir("store-stats-cache");
+        let mem = MemCli::new(&dir);
+
+        let a = mem
+            .put_node(&Node {
+                kind: "memory".to_string(),
+                fields_json: r#"{"text":"first","kind":"project"}"#.to_string(),
+            })
+            .expect("put a");
+        mem.bind("a", &a).expect("bind a");
+
+        // First call computes; the warm cache is now populated.
+        let s1 = mem.store_stats().expect("stats 1");
+        assert_eq!(s1.names, 1);
+        assert!(s1.blocks >= 1);
+        assert!(
+            mem.stats_cache.lock().unwrap().is_some(),
+            "the first call must populate the warm cache"
+        );
+
+        // A second call with no changes returns the same result from the cache
+        // (same fingerprint), never stale.
+        let s2 = mem.store_stats().expect("stats 2");
+        assert_eq!(s1.names, s2.names);
+        assert_eq!(s1.blocks, s2.blocks);
+        assert_eq!(s1.reachable, s2.reachable);
+
+        // Adding + binding a new record changes the store fingerprint, so the cache
+        // busts and the next call reflects the new name (never the cached count).
+        let b = mem
+            .put_node(&Node {
+                kind: "memory".to_string(),
+                fields_json: r#"{"text":"second","kind":"project"}"#.to_string(),
+            })
+            .expect("put b");
+        mem.bind("b", &b).expect("bind b");
+        let s3 = mem.store_stats().expect("stats 3");
+        assert_eq!(s3.names, 2, "cache must bust when a name is added");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slow_stats_are_reused_for_a_while_and_fast_ones_never() {
+        let secs = Duration::from_secs;
+        assert_eq!(
+            StatsCache::reuse_for(Duration::from_millis(249)),
+            Duration::ZERO
+        );
+        assert_eq!(StatsCache::reuse_for(secs(3)), secs(60));
+        assert_eq!(StatsCache::reuse_for(secs(300)), secs(600));
+
+        let dir = temp_workdir("store-stats-slow");
+        let mem = MemCli::new(&dir);
+        let put = |name: &str| {
+            let cid = mem
+                .put_node(&Node {
+                    kind: "memory".to_string(),
+                    fields_json: format!(r#"{{"text":"{name}","kind":"project"}}"#),
+                })
+                .expect("put");
+            mem.bind(name, &cid).expect("bind");
+        };
+        put("a");
+        assert_eq!(mem.store_stats().expect("stats").names, 1);
+
+        // As if that count had taken three seconds: a change does not start another.
+        let age = |by: Duration| {
+            let mut cache = mem.stats_cache.lock().unwrap();
+            let entry = cache.as_mut().unwrap();
+            entry.took = secs(3);
+            entry.counted_at = Instant::now().checked_sub(by).expect("uptime");
+        };
+        age(secs(0));
+        put("b");
+        assert_eq!(mem.store_stats().expect("stats").names, 1);
+        // Later the old ones are still returned at once, and a new count follows.
+        age(secs(61));
+        assert_eq!(mem.store_stats().expect("stats").names, 1);
+        let deadline = Instant::now() + secs(20);
+        while mem.stats_cache.lock().unwrap().as_ref().unwrap().stats.names != 2 {
+            assert!(Instant::now() < deadline, "no new count was made");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mem.store_stats().expect("stats").names, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_count_shared_blocks_once_and_leave_orphans_out() {
+        let dir = temp_workdir("store-stats-shared");
+        let mem = MemCli::new(&dir);
+        let blob = mem.put_blob(b"shared", "text/plain").expect("blob");
+        let first = mem.checkpoint("one", &blob, None).expect("one");
+        let second = mem.checkpoint("two", &blob, Some(&first)).expect("two");
+        mem.bind("one", &first).expect("bind");
+        mem.bind("two", &second).expect("bind");
+        mem.put_blob(b"nobody's", "text/plain").expect("orphan");
+
+        let stats = mem.store_stats().expect("stats");
+        let union = mem
+            .reachable_union(&[first.clone(), second.clone()])
+            .expect("union");
+        let walked: std::collections::HashSet<String> = [first, second]
+            .iter()
+            .flat_map(|root| mem.walk(root).expect("walk"))
+            .map(|cid| cid.0)
+            .collect();
+        assert_eq!(union, walked);
+        assert_eq!(stats.reachable, union.len());
+        assert!(stats.orphans >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn day_event_keys_are_those_day_contains_finds() {
+        let dir = temp_workdir("day-event-keys");
+        let mem = MemCli::new(&dir);
+        assert!(mem.day_event_keys("2026-01-02").expect("none").is_empty());
+        let cid = mem.put_blob(b"event", "text/plain").expect("blob");
+        for key in ["e1", "e2"] {
+            mem.record_event_in_day("2026-01-02", key, &cid)
+                .expect("record");
+        }
+        let keys = mem.day_event_keys("2026-01-02").expect("keys");
+        assert_eq!(keys.len(), 2);
+        for key in &keys {
+            assert!(mem.day_contains("2026-01-02", key).expect("contains"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

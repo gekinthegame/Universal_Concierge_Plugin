@@ -255,6 +255,108 @@ name = "coder"
     assert!(stdout.contains("concierge ready (front, worker coder)"));
 }
 
+// CK264-R2: a store Concierge's own programs write to is only read by this program.
+#[test]
+fn a_store_managed_by_concierge_is_read_and_never_changed() {
+    let dir = TempDir::new().unwrap();
+    write_quiet_config(dir.path());
+    let stdout = |out: &Output| String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let first = stdout(&mem(
+        dir.path(),
+        &[
+            "put",
+            r#"{"type":"memory","text":"TEST 1","kind":"project"}"#,
+        ],
+    ));
+    assert!(
+        mem(dir.path(), &["bind", "TEST/name", &first])
+            .status
+            .success()
+    );
+    let unnamed = stdout(&mem(
+        dir.path(),
+        &[
+            "put",
+            r#"{"type":"memory","text":"TEST 2","kind":"project"}"#,
+        ],
+    ));
+    let store = dir.path().join(".concierge");
+    let before = |file: &str| std::fs::read(store.join(file)).ok();
+    let (snapshot, log) = (before("names.json"), before("names.log"));
+
+    // Either backend's marker, and one that cannot be read as either.
+    for marker in ["json\n", "sqlite\n", "something else"] {
+        std::fs::write(store.join(".name-authority"), marker).unwrap();
+        for refused in [
+            mem(dir.path(), &["bind", "TEST/name", &unnamed]),
+            mem(dir.path(), &["bind", "TEST/other", &unnamed]),
+            mem(dir.path(), &["gc"]),
+            mem(
+                dir.path(),
+                &[
+                    "put",
+                    r#"{"type":"memory","text":"TEST 3","kind":"project"}"#,
+                ],
+            ),
+        ] {
+            assert!(!refused.status.success(), "{marker:?}");
+            let said = String::from_utf8_lossy(&refused.stderr).to_string();
+            assert!(
+                said.contains("managed by Concierge") && said.contains("Nothing was changed"),
+                "{said}"
+            );
+        }
+        assert_eq!(
+            (before("names.json"), before("names.log")),
+            (snapshot.clone(), log.clone()),
+            "{marker:?}"
+        );
+        // Reading still works, and the record no name is bound to was not swept.
+        assert_eq!(
+            stdout(&mem(dir.path(), &["resolve", "TEST/name"])),
+            first,
+            "{marker:?}"
+        );
+        assert!(
+            mem(dir.path(), &["get", &unnamed]).status.success(),
+            "{marker:?}"
+        );
+        assert!(mem(dir.path(), &["ls"]).status.success(), "{marker:?}");
+    }
+    // While a Concierge program holds the store's lock (it may be claiming the store
+    // right now), a changing command waits; it does not look for the marker early.
+    std::fs::remove_file(store.join(".name-authority")).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(store.join(".gc.lock"))
+        .unwrap();
+    lock.lock_shared().unwrap(); // as a name write holds it
+    let waiting = Command::new(env!("CARGO_BIN_EXE_mem"))
+        .current_dir(dir.path())
+        .args(["bind", "TEST/name", &unnamed])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    std::fs::write(store.join(".name-authority"), "json\n").unwrap(); // the claim is finished
+    lock.unlock().unwrap();
+    let done = waiting.wait_with_output().unwrap();
+    assert!(
+        !done.status.success(),
+        "it waited for the lock and then saw the marker"
+    );
+    assert!(String::from_utf8_lossy(&done.stderr).contains("managed by Concierge"));
+    assert_eq!(stdout(&mem(dir.path(), &["resolve", "TEST/name"])), first);
+    // Without the marker it is this program's own store again.
+    std::fs::remove_file(store.join(".name-authority")).unwrap();
+    assert!(
+        mem(dir.path(), &["bind", "TEST/name", &unnamed])
+            .status
+            .success()
+    );
+}
+
 #[test]
 fn put_get_bind_resolve_and_cat_use_the_local_store() {
     let dir = TempDir::new().unwrap();
@@ -310,7 +412,17 @@ fn gc_sweeps_an_orphan_and_get_cat_return_its_tombstone_receipt() {
     assert_success(&put);
     let cid = String::from_utf8(put.stdout).unwrap().trim().to_string();
 
-    // GC sweeps it and reports one orphan pruned.
+    // Just written, so its writer may be about to name it: GC leaves it alone.
+    let gc = mem(dir.path(), &["gc"]);
+    assert_success(&gc);
+    let summary = String::from_utf8_lossy(&gc.stdout);
+    assert!(summary.contains("pruned 0 "), "gc summary:\n{summary}");
+
+    // Two hours later GC sweeps it and reports one orphan pruned.
+    let block = dir.path().join(".concierge/blocks").join(&cid);
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let file = std::fs::File::options().write(true).open(block).unwrap();
+    file.set_modified(then).unwrap();
     let gc = mem(dir.path(), &["gc"]);
     assert_success(&gc);
     let summary = String::from_utf8_lossy(&gc.stdout);

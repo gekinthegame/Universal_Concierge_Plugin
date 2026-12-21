@@ -9,8 +9,17 @@ use crate::transport::{read_frame, write_frame};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 #[cfg(windows)]
 use uds_windows::UnixStream;
+
+/// Cap how long a single request waits on a kernel that accepted the connection but is slow
+/// or stuck to respond. Without this the read blocks **forever**, so one wedged kernel call
+/// freezes the whole caller — e.g. the GUI's startup data load, which then never clears its
+/// "Working…" overlay. On timeout the request errors and callers fall back to their local
+/// route. Generous enough for legitimately slow reads (cold index/search); only a genuine
+/// stall trips it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Is a kernel daemon reachable right now? A cheap connect probe used by
 /// supervisors before deciding whether to spawn.
@@ -21,6 +30,9 @@ pub fn available() -> bool {
 /// Send one request to the kernel and await its response.
 pub fn send(req: &Request) -> io::Result<Response> {
     let mut stream = UnixStream::connect(crate::socket_path())?;
+    // Never block indefinitely on a stuck/slow kernel — fail and let the caller fall back.
+    let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
     let bytes =
         serde_json::to_vec(req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_frame(&mut stream, &bytes)?;

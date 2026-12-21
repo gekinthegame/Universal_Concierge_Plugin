@@ -82,7 +82,7 @@ jobs:
           PY
 
       - name: Build (release)
-        run: cargo build --release --locked -p concierge-plugin -p concierge-kernel --target ${{ matrix.target }}
+        run: cargo build --release --locked -p concierge-plugin -p concierge-kernel -p concierge-resident --target ${{ matrix.target }}
 
       - name: Package (unix)
         if: runner.os != 'Windows'
@@ -92,6 +92,7 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/concierge-plugin" "$stage/"
           cp "target/${{ matrix.target }}/release/concierge-kernel" "$stage/"
+          cp "target/${{ matrix.target }}/release/concierge-resident" "$stage/"
           cp README.md "$stage/" 2>/dev/null || true
           tar -czf "${{ matrix.asset }}.tar.gz" "$stage"
 
@@ -103,6 +104,7 @@ jobs:
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/concierge-plugin.exe" "$stage/"
           cp "target/${{ matrix.target }}/release/concierge-kernel.exe" "$stage/"
+          cp "target/${{ matrix.target }}/release/concierge-resident.exe" "$stage/"
           cp README.md "$stage/" 2>/dev/null || true
           7z a "${{ matrix.asset }}.zip" "$stage" >/dev/null
 
@@ -139,7 +141,10 @@ jobs:
           lipo -create -output concierge-kernel \
             concierge-plugin-macos-arm64/concierge-kernel \
             concierge-plugin-macos-x64/concierge-kernel
-          bash packaging/macos/build-dmg.sh concierge-plugin crates/gui/src/logo.png "Universal-Concierge-macos.dmg" concierge-kernel
+          lipo -create -output concierge-resident \
+            concierge-plugin-macos-arm64/concierge-resident \
+            concierge-plugin-macos-x64/concierge-resident
+          bash packaging/macos/build-dmg.sh concierge-plugin crates/gui/src/logo.png "Universal-Concierge-macos.dmg" concierge-kernel concierge-resident
 
       - uses: actions/upload-artifact@v4
         with:
@@ -167,6 +172,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "unpacked/concierge-plugin-windows-x64/concierge-plugin.exe" "$stage/"
           Copy-Item "unpacked/concierge-plugin-windows-x64/concierge-kernel.exe" "$stage/"
+          Copy-Item "unpacked/concierge-plugin-windows-x64/concierge-resident.exe" "$stage/"
           Copy-Item "packaging/windows/concierge.iss" "$stage/"
           Copy-Item "packaging/windows/launch.vbs" "$stage/"
 

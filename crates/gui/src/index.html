@@ -24,6 +24,9 @@
       <button class="tab" data-view="brain">Brain</button>
       <button class="tab" data-view="wallet">Wallet</button>
       <button class="tab" data-view="updates">Updates</button>
+      <button class="tab" data-view="homestead">Homestead</button>
+      <button class="tab" data-view="office">Office</button>
+      <button class="tab" data-view="atlas">Atlas</button>
       <button class="tab tab-cta active" data-view="canvas">Studio</button>
       <div id="console-mini" class="console-mini" title="System Console — click to expand" role="button" tabindex="0">
         <span class="dot"></span>
@@ -129,6 +132,8 @@
           <button id="new-app" class="new-choice"><span class="nc-emoji">📱</span><b>Mobile App / Game</b><small>installable PWA · app-ready files</small></button>
           <button id="new-movie" class="new-choice"><span class="nc-emoji">🎬</span><b>Movie / Animation</b><small>2D motion · GSAP + Lottie</small></button>
           <button id="new-game" class="new-choice"><span class="nc-emoji">🎮</span><b>Game / 3D</b><small>Babylon engine · scene · game · movie</small></button>
+          <button id="new-land2d" class="new-choice"><span class="nc-emoji">🏞️</span><b>Land · 2D</b><small>signed homestead land · appears in Homestead</small></button>
+          <button id="new-land3d" class="new-choice"><span class="nc-emoji">🏔️</span><b>Land · 3D</b><small>signed land · Babylon engine</small></button>
         </div>
         <div id="new-status" class="eyebrow"></div>
       </div>
@@ -185,6 +190,7 @@
         </div>
         <div class="eyebrow">Choose where to publish. IPFS keeps it sovereign on your own swarm; the others are free hosting tiers.</div>
         <div class="publish-list">
+          <button id="cv-pub-land" class="menu-item" style="color:var(--gold);">🏠 Publish as Land <span class="limit">public IPFS or private encrypted swarm</span></button>
           <button id="cv-pub-ipfs" class="menu-item">IPFS (Public Swarm) <span class="limit">Unlimited · sovereign</span></button>
           <button id="cv-pub-github" class="menu-item">GitHub Pages <span class="limit">~1 GB site</span></button>
           <button id="cv-pub-netlify" class="menu-item">Netlify <span class="limit">free tier</span></button>
@@ -299,6 +305,9 @@
           <button id="brain-model-apply" data-action="brainModelApply" class="tool-button" style="width:100%;">Apply model</button>
         </div>
         <div id="brain-rich" class="wallet-card" style="display:none;"></div>
+        <div class="msg-section" style="margin-top:14px;">Residents · on-node desks</div>
+        <div class="eyebrow">Each resident is a supervised process on this node with a desk: it runs the local model's turn itself and, in world mode, moves a droid on the land. Chat opens in its own window, so it stays up while you use the other tabs.</div>
+        <div id="brain-residents" class="wallet-card"></div>
       </div>
       <div class="brain-embedder-full">
         <div class="msg-section">Embedder</div>
@@ -431,6 +440,24 @@
         </div>
       </div>
     </div></div>
+    <div id="homestead-view" class="view"><div class="content" style="height:100%;box-sizing:border-box;padding:0;">
+      <div id="homestead-viewport" style="width:100%;height:100%;min-height:520px;"></div>
+    </div></div>
+    <div id="office-view" class="view"><div class="content" style="height:100%;box-sizing:border-box;padding:0;">
+      <div id="office-viewport" style="width:100%;height:100%;min-height:520px;"></div>
+    </div></div>
+    <div id="atlas-view" class="view"><div class="content">
+      <div class="msg-section">Atlas — the world map</div>
+      <div class="eyebrow">Every land you've stamped, plotted as an island. The Atlas reads only the signed manifest core, so it maps 2D and 3D lands the same way. Placement is <strong>anonymous by default</strong>: islands float in an abstract ocean, never your real location, until you opt in below.</div>
+      <label class="eyebrow" style="display:flex;align-items:center;gap:8px;margin:8px 0;">
+        <input type="checkbox" id="atlas-geo-optin"> Place my lands at my real location (GeoIP opt-in)
+      </label>
+      <div class="wallet-card" style="padding:0;overflow:hidden;">
+        <svg id="atlas-svg" viewBox="0 0 600 360" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Atlas world map" style="width:100%;display:block;background:#0a1430;"></svg>
+      </div>
+      <div id="atlas-empty" class="eyebrow" style="display:none;">No lands yet — stamp one with Studio → Publish → Publish as Land, then it appears here.</div>
+      <div class="eyebrow" style="opacity:.7;">Geo data: <a href="https://db-ip.com" target="_blank" rel="noopener">DB-IP</a> (CC-BY-4.0), bundled offline — no third-party lookups.</div>
+    </div></div>
     <form id="chat-bar" class="chat-bar" aria-label="Direct private chat">
       <button type="button" id="chat-id" class="chat-id" title="Your username — click to copy. Share it so other Concierge users can message you.">
         <span class="id-dot"></span><span id="chat-id-label">offline</span>
@@ -461,6 +488,7 @@
 <script src="/app.js"></script>
 <script src="/wallet.js"></script>
 <script src="/studio.js"></script>
+<script src="/office_tab.js"></script>
 
 </body>
 </html>

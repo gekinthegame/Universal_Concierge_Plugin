@@ -391,6 +391,8 @@ fn l2_normalize(v: &mut [f32]) {
 }
 
 /// Cosine similarity, clamped to [0, 1] (inputs are normalized → this is a dot).
+// Exact cosine — retained for tests (the production similarity now comes from turbovec).
+#[cfg(test)]
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
     dot.clamp(0.0, 1.0)
@@ -459,7 +461,9 @@ fn pagerank(nodes: &[String], out_edges: &HashMap<String, Vec<String>>) -> HashM
 struct IndexEntry {
     cid: String,
     kind: String,
-    vector: Vec<f32>,
+    // The dense vector itself lives in the compressed `VectorStore`, keyed by `cid` (Phase 3)
+    // — that's the RAM win. The entry holds no slot id: the `VectorStore`'s cid↔id map owns it,
+    // so search resolves scores by CID and the snapshot stays metadata-only.
     text: String,
     tokens: usize,
     outbound: Vec<String>,
@@ -510,10 +514,30 @@ pub struct RetrieveResult {
     pub budget_tokens: usize,
 }
 
+/// When a long piece of indexing saves what it has finished: after at least `batch`
+/// records, if `due` then says so. `due` is asked only between records.
+pub struct Checkpoints<'a> {
+    pub batch: usize,
+    pub due: Box<dyn FnMut() -> bool + 'a>,
+}
+
+impl Checkpoints<'static> {
+    /// No saves on the way: for indexing that is short, or that the caller saves.
+    pub fn never() -> Self {
+        Self {
+            batch: usize::MAX,
+            due: Box::new(|| false),
+        }
+    }
+}
+
 /// The node-resident Librarian: a capability-scoped index + the retrieve API.
 pub struct Librarian<E: Embedder> {
     embedder: E,
     entries: Vec<IndexEntry>,
+    /// Compressed vectors (turbovec), keyed by CID. Persisted separately from the entry
+    /// metadata snapshot; rebuildable from the canonical blocks.
+    vectors: crate::vector::VectorStore,
 }
 
 impl<E: Embedder> Librarian<E> {
@@ -521,7 +545,11 @@ impl<E: Embedder> Librarian<E> {
     /// kernel capture path when a fresh store starts accreting records before the
     /// first full search.
     pub fn empty(embedder: E) -> Self {
-        Self::finish(embedder, Vec::new())
+        // `VectorStore::new` only fails on an invalid bit width, which is a compile-time
+        // constant here, so an empty index is effectively infallible.
+        let vectors =
+            crate::vector::VectorStore::new().expect("turbovec lazy init (valid bit width)");
+        Self::finish(embedder, Vec::new(), vectors)
     }
 
     /// Index every content-bearing node reachable from `roots` (the capability
@@ -552,22 +580,19 @@ impl<E: Embedder> Librarian<E> {
         Self::index_cids(mem, embedder, scope_all(mem)?, None)
     }
 
-    /// Like [`index_all`], but reuses a persisted, model-tagged embedding cache
-    /// (`<store>/embed-cache.json`) so unchanged nodes are not re-embedded across
-    /// rebuilds or restarts — the persistence win without a heavyweight vector DB
-    /// (LanceDB ANN remains the future feature-gated scale backend). Embedding is
-    /// the expensive step (especially semantic); this skips it for known CIDs.
+    /// Like [`index_all`], but **reuses** a pre-turbovec `embed-cache.json` if present, so the
+    /// first build after upgrading doesn't re-embed every node (the one-time migration). The
+    /// vectors land in the compressed turbovec store, persisted as the snapshot's `.tvim`;
+    /// `embed-cache.json` is **no longer written** (it held full `f32` vectors, which would
+    /// forfeit the disk win), so it is effectively retired — left on disk only as a stale
+    /// reuse source until removed.
     pub fn index_all_persistent(mem: &MemCli, embedder: E) -> Result<Self> {
         let scope = scope_all(mem)?;
-        let cache_path = mem.store_dir().ok().map(|dir| dir.join("embed-cache.json"));
-        let mut cache = cache_path
-            .as_ref()
-            .map(|path| EmbedCache::load(path, &embedder.id()));
-        let librarian = Self::index_cids(mem, embedder, scope, cache.as_mut())?;
-        if let (Some(cache), Some(path)) = (&cache, &cache_path) {
-            cache.save(path);
-        }
-        Ok(librarian)
+        let mut cache = mem
+            .store_dir()
+            .ok()
+            .map(|dir| EmbedCache::load(&dir.join("embed-cache.json"), &embedder.id()));
+        Self::index_cids(mem, embedder, scope, cache.as_mut())
     }
 
     /// Index an explicit set of CIDs (already scope-resolved). When `cache` is
@@ -591,6 +616,7 @@ impl<E: Embedder> Librarian<E> {
         // Build entries (content-bearing live nodes only) via the shared builder,
         // restricting links to the scope so the gravity graph never reaches outside it.
         let mut entries = Vec::new();
+        let mut vectors = crate::vector::VectorStore::new()?;
         for cid in &cids {
             let Some(Record::Live {
                 kind, body_json, ..
@@ -598,7 +624,7 @@ impl<E: Embedder> Librarian<E> {
             else {
                 continue;
             };
-            if let Some(entry) = Self::build_entry(
+            if let Some((entry, vector)) = Self::build_entry(
                 &embedder,
                 mem,
                 &cid.0,
@@ -607,10 +633,11 @@ impl<E: Embedder> Librarian<E> {
                 &scope,
                 cache.as_deref_mut(),
             ) {
+                vectors.add(&entry.cid, &vector)?;
                 entries.push(entry);
             }
         }
-        Ok(Self::finish(embedder, entries))
+        Ok(Self::finish(embedder, entries, vectors))
     }
 
     /// Build one [`IndexEntry`] from a live record: extract its searchable text,
@@ -627,7 +654,7 @@ impl<E: Embedder> Librarian<E> {
         body_json: &str,
         scope: &HashSet<String>,
         cache: Option<&mut EmbedCache>,
-    ) -> Option<IndexEntry> {
+    ) -> Option<(IndexEntry, Vec<f32>)> {
         if is_scaffolding(kind) {
             return None;
         }
@@ -661,26 +688,34 @@ impl<E: Embedder> Librarian<E> {
         let created_at = serde_json::from_str::<serde_json::Value>(body_json)
             .ok()
             .and_then(|v| v.get("created_at").and_then(serde_json::Value::as_u64));
-        Some(IndexEntry {
-            cid: cid.to_string(),
-            kind: kind.to_string(),
+        // The caller adds `vector` to the `VectorStore` (keyed by `cid`); the entry itself
+        // carries no slot id.
+        Some((
+            IndexEntry {
+                cid: cid.to_string(),
+                kind: kind.to_string(),
+                text,
+                tokens,
+                outbound: links,
+                created_at,
+                gravity: 0.0,
+                density: 0.0,
+                recency: 0.0,
+            },
             vector,
-            text,
-            tokens,
-            outbound: links,
-            created_at,
-            gravity: 0.0,
-            density: 0.0,
-            recency: 0.0,
-        })
+        ))
     }
 
     /// Build the index from its entries, then compute graph signals once. The
     /// out-edge graph is derived from each entry's own `outbound`, so entries are
     /// the single source of truth — an appended node carries its own edges and no
     /// separate edge map has to be threaded through.
-    fn finish(embedder: E, entries: Vec<IndexEntry>) -> Self {
-        let mut me = Self { embedder, entries };
+    fn finish(embedder: E, entries: Vec<IndexEntry>, vectors: crate::vector::VectorStore) -> Self {
+        let mut me = Self {
+            embedder,
+            entries,
+            vectors,
+        };
         me.recompute_signals();
         me
     }
@@ -738,6 +773,29 @@ impl<E: Embedder> Librarian<E> {
     /// quarantined, scaffolding, and empty CIDs are skipped. Returns how many
     /// entries were added — O(new), never O(store), and never a `scope_all` walk.
     pub fn append_records(&mut self, mem: &MemCli, cids: &[Cid]) -> Result<usize> {
+        self.append_records_saving(mem, cids, &mut Checkpoints::never())
+    }
+
+    /// [`Self::append_records`], saving the index to the disk between batches of
+    /// records whenever `checkpoints` says a save is due, so that a long catch-up
+    /// which is cut short keeps what it had finished by its last save.
+    pub fn append_records_saving(
+        &mut self,
+        mem: &MemCli,
+        cids: &[Cid],
+        checkpoints: &mut Checkpoints<'_>,
+    ) -> Result<usize> {
+        self.append_in_batches(mem, cids, None, checkpoints)
+    }
+
+    /// The one loop every build, catch-up and capture goes through.
+    fn append_in_batches(
+        &mut self,
+        mem: &MemCli,
+        cids: &[Cid],
+        mut cache: Option<&mut EmbedCache>,
+        checkpoints: &mut Checkpoints<'_>,
+    ) -> Result<usize> {
         let mut scope: HashSet<String> = self.entries.iter().map(|e| e.cid.clone()).collect();
         let quarantine = mem.quarantine_registry().unwrap_or_default();
         let fresh: Vec<Cid> = cids
@@ -752,12 +810,11 @@ impl<E: Embedder> Librarian<E> {
         for c in &fresh {
             scope.insert(c.0.clone());
         }
-        let cache_path = mem.store_dir().ok().map(|dir| dir.join("embed-cache.json"));
-        let mut cache = cache_path
-            .as_ref()
-            .map(|path| EmbedCache::load(path, &self.embedder.id()));
+        // Appended CIDs are new, so there's nothing to reuse — embed fresh into the turbovec
+        // store (no `embed-cache.json`; the vectors persist via the snapshot's `.tvim`).
         let records = mem.get_many(&fresh)?;
         let mut added = 0usize;
+        let mut since_save = 0usize;
         for cid in &fresh {
             let Some(Record::Live {
                 kind, body_json, ..
@@ -765,23 +822,29 @@ impl<E: Embedder> Librarian<E> {
             else {
                 continue;
             };
-            if let Some(entry) = Self::build_entry(
+            let built = Self::build_entry(
                 &self.embedder,
                 mem,
                 &cid.0,
                 kind,
                 body_json,
                 &scope,
-                cache.as_mut(),
-            ) {
+                cache.as_deref_mut(),
+            );
+            if let Some((entry, vector)) = built {
+                self.vectors.add(&entry.cid, &vector)?;
                 self.entries.push(entry);
                 added += 1;
+                since_save += 1;
+            }
+            if since_save >= checkpoints.batch && (checkpoints.due)() {
+                // What is saved is what a later start loads and ranks with.
+                self.recompute_signals();
+                self.save_snapshot(mem);
+                since_save = 0;
             }
         }
         if added > 0 {
-            if let (Some(cache), Some(path)) = (&cache, &cache_path) {
-                cache.save(path);
-            }
             self.recompute_signals();
         }
         Ok(added)
@@ -793,6 +856,15 @@ impl<E: Embedder> Librarian<E> {
     /// not an idle timer. Appends are O(new); the only whole-store cost is the cheap
     /// single-open `scope_all` walk to discover what's new.
     pub fn reconcile(&mut self, mem: &MemCli) -> Result<usize> {
+        self.reconcile_saving(mem, &mut Checkpoints::never())
+    }
+
+    /// [`Self::reconcile`], with the index saved between batches when a save is due.
+    pub fn reconcile_saving(
+        &mut self,
+        mem: &MemCli,
+        checkpoints: &mut Checkpoints<'_>,
+    ) -> Result<usize> {
         let known: HashSet<String> = self.entries.iter().map(|e| e.cid.clone()).collect();
         let fresh: Vec<Cid> = scope_all(mem)?
             .into_iter()
@@ -802,33 +874,55 @@ impl<E: Embedder> Librarian<E> {
         if fresh.is_empty() {
             return Ok(0);
         }
-        self.append_records(mem, &fresh)
+        self.append_records_saving(mem, &fresh, checkpoints)
+    }
+
+    /// Build the whole index as [`Self::index_all_persistent`] does, saving it between
+    /// batches when a save is due. A build that is cut short is taken up at its next
+    /// start from the last save, by `load_snapshot` and `reconcile`.
+    pub fn index_all_persistent_saving(
+        mem: &MemCli,
+        embedder: E,
+        checkpoints: &mut Checkpoints<'_>,
+    ) -> Result<Self> {
+        let scope: Vec<Cid> = scope_all(mem)?.into_iter().map(Cid).collect();
+        let mut cache = mem
+            .store_dir()
+            .ok()
+            .map(|dir| EmbedCache::load(&dir.join("embed-cache.json"), &embedder.id()));
+        let mut me = Self::empty(embedder);
+        me.append_in_batches(mem, &scope, cache.as_mut(), checkpoints)?;
+        Ok(me)
     }
 
     /// Persist the assembled index to `<store>/index-snapshot.json` so the next
-    /// startup LOADS it instead of rebuilding. Atomic (temp + rename), tagged with
-    /// the embedder model id + a format version so a model/schema change is
-    /// detected on load and safely ignored. Self-contained (vectors stored inline).
-    pub fn save_snapshot(&self, mem: &MemCli) {
-        let Some(path) = mem
-            .store_dir()
-            .ok()
-            .map(|dir| dir.join(INDEX_SNAPSHOT_FILE))
-        else {
-            return;
+    /// startup LOADS it instead of rebuilding. Tagged with the embedder model id + a
+    /// format version so a model/schema change is detected on load and safely ignored.
+    /// The vectors are saved beside it (turbovec `.tvim` + its mapping).
+    ///
+    /// Returns whether all of it is on the disk. Each file is written under another
+    /// name, synced and renamed, the vectors first; so a save that is cut short leaves
+    /// either the save before it, or newer vectors beside the older list of entries.
+    /// `load_snapshot` reads both of those: an entry with no vector is left out and
+    /// indexed again, and a vector with no entry is replaced when its record is.
+    pub fn save_snapshot(&self, mem: &MemCli) -> bool {
+        let Some(dir) = mem.store_dir().ok() else {
+            return false;
         };
+        let path = dir.join(INDEX_SNAPSHOT_FILE);
         let snap = IndexSnapshotRef {
             version: INDEX_SNAPSHOT_VERSION,
             model: self.embedder.id(),
             entries: &self.entries,
         };
         let Ok(bytes) = serde_json::to_vec(&snap) else {
-            return;
+            return false;
         };
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let written = std::fs::write(&tmp, &bytes).is_ok()
+            && crate::vector::sync_to_disk(&tmp).is_ok()
+            && self.vectors.save(&dir.join(VECTOR_INDEX_FILE)).is_ok();
+        written && std::fs::rename(&tmp, &path).is_ok()
     }
 
     /// Load a persisted index snapshot if present and valid for this embedder
@@ -839,15 +933,23 @@ impl<E: Embedder> Librarian<E> {
     where
         E: Clone,
     {
-        let path = mem.store_dir().ok()?.join(INDEX_SNAPSHOT_FILE);
-        let bytes = std::fs::read(&path).ok()?;
+        let dir = mem.store_dir().ok()?;
+        let bytes = std::fs::read(dir.join(INDEX_SNAPSHOT_FILE)).ok()?;
         let snap: IndexSnapshotOwned = serde_json::from_slice(&bytes).ok()?;
         if snap.version != INDEX_SNAPSHOT_VERSION || snap.model != embedder.id() {
             return None;
         }
+        // The vectors are persisted separately (turbovec); both are required to restore. A
+        // missing/invalid `.tvim` returns `None`, so the caller rebuilds from the blocks.
+        let vectors = crate::vector::VectorStore::load(&dir.join(VECTOR_INDEX_FILE))?;
+        // An entry whose vector was never saved cannot be found by a search. Left out
+        // here, its record is one the next `reconcile` does not know and indexes again.
+        let mut entries = snap.entries;
+        entries.retain(|entry| vectors.contains(&entry.cid));
         Some(Self {
             embedder: embedder.clone(),
-            entries: snap.entries,
+            entries,
+            vectors,
         })
     }
 
@@ -890,6 +992,23 @@ impl<E: Embedder> Librarian<E> {
         kinds: Option<&[String]>,
     ) -> RetrieveResult {
         let qv = self.embedder.embed(query);
+        // Two-stage retrieval: when a kind filter is set, narrow to those CIDs first (the
+        // allowlist) and vector-search within it; otherwise search the whole index. The
+        // similarity scores come from turbovec and replace the old in-memory cosine.
+        let allow_cids: Option<Vec<String>> = kinds.map(|ks| {
+            self.entries
+                .iter()
+                .filter(|e| ks.iter().any(|k| k == &e.kind))
+                .map(|e| e.cid.clone())
+                .collect()
+        });
+        let score_map: HashMap<String, f32> = self
+            .vectors
+            .search(&qv, self.entries.len(), allow_cids.as_deref())
+            .into_iter()
+            .collect();
+        let sim_of = |cid: &str| score_map.get(cid).copied().unwrap_or(0.0);
+
         let by_cid: HashMap<&str, &IndexEntry> =
             self.entries.iter().map(|e| (e.cid.as_str(), e)).collect();
         let score_of = |e: &IndexEntry, sim: f32| {
@@ -904,7 +1023,7 @@ impl<E: Embedder> Librarian<E> {
             .entries
             .iter()
             .map(|e| {
-                let sim = cosine(&qv, &e.vector);
+                let sim = sim_of(&e.cid);
                 (score_of(e, sim), sim, e)
             })
             .collect();
@@ -958,7 +1077,7 @@ impl<E: Embedder> Librarian<E> {
                     if used + linked.tokens > token_budget {
                         continue;
                     }
-                    let sim = cosine(&qv, &linked.vector);
+                    let sim = sim_of(&linked.cid);
                     chosen.push((score_of(linked, sim), sim, linked, hop));
                     included.insert(linked.cid.as_str());
                     used += linked.tokens;
@@ -997,10 +1116,64 @@ impl<E: Embedder> Librarian<E> {
     }
 }
 
-/// The whole-store scope: content reachable from ordinary named roots plus the
-/// day-tier HAMT calendar (which the graph walker can't traverse), gathered the
-/// same way the Data Platter forest does.
-fn scope_all(mem: &MemCli) -> Result<HashSet<String>> {
+/// The default hot-memory window: only the last week of captured day-history is kept warm
+/// (embedded + held in memory + searchable). Keeping the *entire* IPLD store hot means
+/// embedding and holding every record — minutes of CPU and many GB of RAM on a large store.
+/// Older days stay on disk, fully retrievable by CID / name / graph; they are just not in the
+/// warm search index. Override with `CONCIERGE_HOT_DAYS` (a day count; `0` / `all` / empty =
+/// the whole store, the pre-window behaviour).
+const DEFAULT_HOT_DAYS: u64 = 7;
+
+/// Parse the `CONCIERGE_HOT_DAYS` value into a window: `None` (whole store) for
+/// `0` / `all` / empty / absent-via-explicit, else the day count. Unparseable falls
+/// back to the default. Pure (no env / clock) so it is unit-testable.
+fn parse_hot_days(raw: Option<&str>) -> Option<u64> {
+    match raw {
+        None => Some(DEFAULT_HOT_DAYS),
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() || value.eq_ignore_ascii_case("all") {
+                None
+            } else {
+                match value.parse::<u64>() {
+                    Ok(0) => None,
+                    Ok(days) => Some(days),
+                    Err(_) => Some(DEFAULT_HOT_DAYS),
+                }
+            }
+        }
+    }
+}
+
+/// The hot window in days, or `None` for "the whole store". Read from `CONCIERGE_HOT_DAYS`
+/// (default a one-week window); public so the kernel can report it at startup.
+pub fn hot_window_days() -> Option<u64> {
+    parse_hot_days(std::env::var("CONCIERGE_HOT_DAYS").ok().as_deref())
+}
+
+/// The earliest day (`YYYY-MM-DD`) kept hot for a given window + clock, or `None` for the
+/// whole store. Pure so the date arithmetic is unit-testable.
+fn cutoff_date_for(days: Option<u64>, now_secs: u64) -> Option<String> {
+    let days = days?;
+    // Inclusive: today minus (days - 1) covers exactly `days` calendar days.
+    let span = days.saturating_sub(1).saturating_mul(86_400);
+    Some(crate::binding::utc_date(now_secs.saturating_sub(span)))
+}
+
+/// The earliest day (`YYYY-MM-DD`) kept hot, or `None` to keep the whole store hot.
+fn hot_window_cutoff_date() -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    cutoff_date_for(hot_window_days(), now)
+}
+
+/// The hot scope: content reachable from ordinary named roots (the user's explicit anchors,
+/// always kept), plus the day-tier HAMT calendar for the recent hot window only. Named roots
+/// are never windowed — only the potentially huge captured day-history is bounded.
+pub(crate) fn scope_all(mem: &MemCli) -> Result<HashSet<String>> {
+    let cutoff = hot_window_cutoff_date();
     let mut scope: HashSet<String> = HashSet::new();
     // Collect the content roots, then expand them all in ONE store open via
     // `reachable_union`. The old code called `mem.walk` per root, and `walk` does
@@ -1009,6 +1182,11 @@ fn scope_all(mem: &MemCli) -> Result<HashSet<String>> {
     let mut roots: Vec<Cid> = Vec::new();
     for (name, cid) in mem.names()? {
         if let Some(date) = name.strip_prefix("day-") {
+            // Hot window: skip day-roots older than the cutoff so a long captured history
+            // is not embedded or held in memory. They remain retrievable, just not warm.
+            if cutoff.as_deref().is_some_and(|cutoff| date < cutoff) {
+                continue;
+            }
             for (_key, event) in mem.day_events(date).unwrap_or_default() {
                 scope.insert(event.0);
             }
@@ -1023,11 +1201,15 @@ fn scope_all(mem: &MemCli) -> Result<HashSet<String>> {
     Ok(scope)
 }
 
-/// The assembled-index snapshot lives next to the embed-cache in the store dir.
+/// The assembled-index (metadata) snapshot in the store dir.
 const INDEX_SNAPSHOT_FILE: &str = "index-snapshot.json";
+/// Base name for the compressed turbovec vectors persisted beside the snapshot
+/// (`<store>/vectors.tvim` + `vectors.tvmap.json`). Replaces `embed-cache.json`.
+const VECTOR_INDEX_FILE: &str = "vectors";
 /// Bump when the on-disk index schema changes, so old snapshots are ignored
-/// (rebuilt) rather than deserialized into the wrong shape.
-const INDEX_SNAPSHOT_VERSION: u32 = 1;
+/// (rebuilt) rather than deserialized into the wrong shape. v2: entries store a turbovec
+/// `vec_id` instead of an inline `f32` vector.
+const INDEX_SNAPSHOT_VERSION: u32 = 2;
 
 /// What `save_snapshot` writes — borrows the live index so serialization copies
 /// nothing. `model` ties the snapshot to its embedder (vectors are model-specific)
@@ -1070,15 +1252,6 @@ impl EmbedCache {
                 vectors: HashMap::new(),
             })
     }
-
-    fn save(&self, path: &std::path::Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(text) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, text);
-        }
-    }
 }
 
 /// Calendar/structural scaffolding carries no searchable content.
@@ -1089,7 +1262,11 @@ fn is_scaffolding(kind: &str) -> bool {
 /// All string leaf values in a record's JSON, concatenated — robust across node
 /// kinds. IPLD link objects (`{"/": "bafy…"}`) are skipped so CIDs do not pollute
 /// the embedding text.
-fn searchable_text(body_json: &str) -> String {
+///
+/// `pub(crate)` so `block_index` (Phase 2) records the *same* text the Librarian
+/// embeds — keeping the SQL `text` column canonical for Phase 3's embed worker,
+/// the way `links_from_record_json` keeps the link graph canonical.
+pub(crate) fn searchable_text(body_json: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body_json) else {
         return String::new();
     };
@@ -1137,6 +1314,39 @@ mod tests {
     use super::*;
     use crate::binding::Node;
 
+    #[test]
+    fn hot_window_days_parses_the_env_knob() {
+        // Default (unset) is a one-week window; explicit "whole store" forms disable it.
+        assert_eq!(parse_hot_days(None), Some(DEFAULT_HOT_DAYS));
+        assert_eq!(parse_hot_days(Some("7")), Some(7));
+        assert_eq!(parse_hot_days(Some("30")), Some(30));
+        assert_eq!(parse_hot_days(Some("0")), None);
+        assert_eq!(parse_hot_days(Some("all")), None);
+        assert_eq!(parse_hot_days(Some("ALL")), None);
+        assert_eq!(parse_hot_days(Some("")), None);
+        assert_eq!(parse_hot_days(Some("   ")), None);
+        // Garbage falls back to the default rather than silently keeping everything hot.
+        assert_eq!(parse_hot_days(Some("lots")), Some(DEFAULT_HOT_DAYS));
+    }
+
+    #[test]
+    fn hot_window_cutoff_covers_exactly_the_requested_days() {
+        let now = 1_750_000_000u64; // a fixed instant; the assertions are clock-independent
+                                    // No window → no cutoff (the whole store stays hot).
+        assert_eq!(cutoff_date_for(None, now), None);
+        // A 1-day window is just today; a 7-day window reaches back six days (inclusive).
+        assert_eq!(
+            cutoff_date_for(Some(1), now),
+            Some(crate::binding::utc_date(now))
+        );
+        assert_eq!(
+            cutoff_date_for(Some(7), now),
+            Some(crate::binding::utc_date(now - 6 * 86_400))
+        );
+        // The cutoff is a YYYY-MM-DD string, so day-root names compare correctly against it.
+        assert!(cutoff_date_for(Some(7), now).unwrap() < crate::binding::utc_date(now));
+    }
+
     #[cfg(feature = "semantic-embed")]
     #[test]
     fn nomic_model_id_resolves_to_a_real_nomic_model() {
@@ -1172,14 +1382,15 @@ mod tests {
         /// As [`from_raw`] but with an explicit `created_at` per node, to test recency.
         fn from_raw_dated(raw: Vec<(&str, &str, Vec<&str>, Option<u64>)>) -> Self {
             let embedder = LexicalEmbedder::default();
+            let mut vectors = crate::vector::VectorStore::new().unwrap();
             let entries = raw
                 .into_iter()
                 .map(|(cid, text, outbound, created_at)| {
                     let outbound: Vec<String> = outbound.into_iter().map(String::from).collect();
+                    vectors.add(cid, &embedder.embed(text)).unwrap();
                     IndexEntry {
                         cid: cid.to_string(),
                         kind: "memory".to_string(),
-                        vector: embedder.embed(text),
                         text: text.to_string(),
                         tokens: (text.len() / CHARS_PER_TOKEN).max(1),
                         outbound,
@@ -1190,7 +1401,7 @@ mod tests {
                     }
                 })
                 .collect();
-            Librarian::finish(embedder, entries)
+            Librarian::finish(embedder, entries, vectors)
         }
     }
 
@@ -1467,8 +1678,9 @@ mod tests {
     }
 
     #[test]
-    fn persistent_cache_skips_re_embedding_unchanged_nodes() {
+    fn snapshot_reload_skips_re_embedding() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Clone)]
         struct Counting(std::sync::Arc<AtomicUsize>);
         impl Embedder for Counting {
             fn dims(&self) -> usize {
@@ -1496,19 +1708,200 @@ mod tests {
             mem.bind(&format!("n{i}"), &cid).unwrap();
         }
         let first = std::sync::Arc::new(AtomicUsize::new(0));
-        Librarian::index_all_persistent(&mem, Counting(first.clone())).unwrap();
+        let lib = Librarian::index_all_persistent(&mem, Counting(first.clone())).unwrap();
         assert!(
             first.load(Ordering::SeqCst) >= 5,
             "first build embeds all nodes"
         );
-        // Second build: the persisted cache (same model id) serves every vector.
+        // Persist the metadata snapshot + the compressed turbovec vectors (.tvim).
+        lib.save_snapshot(&mem);
+
+        // Reload from the snapshot: the persisted vectors are restored, so nothing is
+        // re-embedded — turbovec's `.tvim` replaces embed-cache.json as the reuse path.
         let second = std::sync::Arc::new(AtomicUsize::new(0));
-        Librarian::index_all_persistent(&mem, Counting(second.clone())).unwrap();
+        let reloaded = Librarian::load_snapshot(&mem, &Counting(second.clone()));
+        assert!(reloaded.is_some(), "snapshot + .tvim reload");
         assert_eq!(
             second.load(Ordering::SeqCst),
             0,
-            "second build reuses every cached vector — no re-embedding"
+            "reload reuses persisted vectors — no re-embedding"
         );
+    }
+
+    /// A save that was cut short after the list of entries was renamed and before
+    /// the vectors were: what a save in the earlier order could leave.
+    /// A store of `count` memories to find, and their block ids.
+    fn store_of_memories(count: usize) -> (tempfile::TempDir, MemCli, Vec<Cid>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = MemCli::new(dir.path());
+        let cids = (0..count)
+            .map(|n| add_memory(&mem, &format!("item-{n}")))
+            .collect();
+        (dir, mem, cids)
+    }
+
+    fn add_memory(mem: &MemCli, name: &str) -> Cid {
+        let fields = format!(r#"{{"text":"{name} comet memory","kind":"reference"}}"#);
+        let cid = mem
+            .put_node(&Node {
+                kind: "memory".to_string(),
+                fields_json: fields,
+            })
+            .unwrap();
+        mem.bind(name, &cid).unwrap();
+        cid
+    }
+
+    fn finds(lib: &Librarian<LexicalEmbedder>, name: &str, cid: &Cid) -> bool {
+        let found = lib.retrieve(&format!("{name} comet memory"), 4000, &[], Depth::Summary);
+        found.items.iter().any(|item| item.cid == cid.0)
+    }
+
+    /// Found by Codex (CL08-B1). Two saves are cut short, with the ordinary catch-up
+    /// between them; each state of the files is made from files real saves wrote.
+    #[test]
+    fn two_saves_cut_short_do_not_lose_a_record_from_search() {
+        let (_dir, mem, cids) = store_of_memories(1);
+        let store = mem.store_dir().unwrap();
+        let mut lib = Librarian::index_all_persistent(&mem, LexicalEmbedder::default()).unwrap();
+        assert!(lib.save_snapshot(&mem));
+        let older_entries = std::fs::read(store.join(INDEX_SNAPSHOT_FILE)).unwrap();
+        let second = add_memory(&mem, "second");
+        assert_eq!(lib.reconcile(&mem).unwrap(), 1);
+        assert!(lib.save_snapshot(&mem));
+        // The first save cut short: its vectors are in place, its entries are not.
+        std::fs::write(store.join(INDEX_SNAPSHOT_FILE), older_entries).unwrap();
+        let mut caught_up = Librarian::load_snapshot(&mem, &LexicalEmbedder::default())
+            .expect("older entries beside newer, whole vectors still load");
+        assert!(caught_up.contains(&cids[0].0) && !caught_up.contains(&second.0));
+        assert_eq!(caught_up.reconcile(&mem).unwrap(), 1);
+        assert!(finds(&caught_up, "second", &second));
+        // The second save cut short: its index file is in place, its mapping is not.
+        let aside = store.join("vectors-of-the-second-save");
+        caught_up.vectors.save(&aside).unwrap();
+        std::fs::copy(aside.with_extension("tvim"), store.join("vectors.tvim")).unwrap();
+        assert!(
+            Librarian::load_snapshot(&mem, &LexicalEmbedder::default()).is_none(),
+            "an index file beside another save's mapping is not loaded"
+        );
+        // So the kernel builds anew, and both records are found.
+        let rebuilt = Librarian::index_all_persistent(&mem, LexicalEmbedder::default()).unwrap();
+        assert!(finds(&rebuilt, "item-0", &cids[0]) && finds(&rebuilt, "second", &second));
+    }
+
+    /// How many entries the snapshot on the disk holds; none when there is no snapshot.
+    fn entries_on_disk(mem: &MemCli) -> usize {
+        Librarian::load_snapshot(mem, &LexicalEmbedder::default()).map_or(0, |lib| lib.len())
+    }
+
+    #[test]
+    fn a_long_build_saves_what_it_has_finished_between_batches() {
+        let (_dir, mem, cids) = store_of_memories(5);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut every_two = Checkpoints {
+            batch: 2,
+            due: Box::new(|| {
+                seen.borrow_mut().push(entries_on_disk(&mem));
+                true
+            }),
+        };
+        let built = Librarian::index_all_persistent_saving(
+            &mem,
+            LexicalEmbedder::default(),
+            &mut every_two,
+        )
+        .unwrap();
+        drop(every_two);
+        // Asked after the second record, with nothing saved yet, and after the fourth,
+        // with the first save on the disk. The fifth is in no save: the build ended.
+        assert_eq!(*seen.borrow(), vec![0, 2]);
+        assert_eq!((built.len(), entries_on_disk(&mem)), (5, 4));
+
+        // The build is cut short here. The next start loads the four and indexes one.
+        let mut next = Librarian::load_snapshot(&mem, &LexicalEmbedder::default()).unwrap();
+        assert_eq!(next.reconcile(&mem).unwrap(), 1);
+        for (n, cid) in cids.iter().enumerate() {
+            assert!(finds(&next, &format!("item-{n}"), cid), "item-{n}");
+        }
+        // Built in batches or at once, the index holds the same records.
+        let at_once = Librarian::index_all_persistent(&mem, LexicalEmbedder::default()).unwrap();
+        let cids_of = |lib: &Librarian<LexicalEmbedder>| -> std::collections::BTreeSet<String> {
+            lib.entries.iter().map(|entry| entry.cid.clone()).collect()
+        };
+        assert_eq!(cids_of(&built), cids_of(&at_once));
+    }
+
+    #[test]
+    fn a_catch_up_saves_only_when_a_save_is_due() {
+        let (_dir, mem, _cids) = store_of_memories(1);
+        let mut lib = Librarian::index_all_persistent(&mem, LexicalEmbedder::default()).unwrap();
+        for n in 0..4 {
+            add_memory(&mem, &format!("later-{n}"));
+        }
+        let mut asked = 0;
+        let mut not_yet = Checkpoints {
+            batch: 1,
+            due: Box::new(|| {
+                asked += 1;
+                false
+            }),
+        };
+        assert_eq!(lib.reconcile_saving(&mem, &mut not_yet).unwrap(), 4);
+        drop(not_yet);
+        assert_eq!(
+            (asked, entries_on_disk(&mem)),
+            (4, 0),
+            "asked each time, never saved"
+        );
+        for n in 0..3 {
+            add_memory(&mem, &format!("last-{n}"));
+        }
+        let mut each = Checkpoints {
+            batch: 1,
+            due: Box::new(|| true),
+        };
+        assert_eq!(lib.reconcile_saving(&mem, &mut each).unwrap(), 3);
+        assert_eq!(entries_on_disk(&mem), 8);
+    }
+
+    #[test]
+    fn an_entry_saved_without_its_vector_is_indexed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = MemCli::new(dir.path());
+        let memory = |name: &str| {
+            let fields = format!(r#"{{"text":"{name} memory to find","kind":"reference"}}"#);
+            let cid = mem
+                .put_node(&Node {
+                    kind: "memory".to_string(),
+                    fields_json: fields,
+                })
+                .unwrap();
+            mem.bind(name, &cid).unwrap();
+            cid
+        };
+        let store = mem.store_dir().unwrap();
+        let vector_files = ["vectors.tvim", "vectors.tvmap.json"];
+        let first = memory("first");
+        let mut lib = Librarian::index_all_persistent(&mem, LexicalEmbedder::default()).unwrap();
+        assert!(lib.save_snapshot(&mem), "a save that is whole says so");
+        for file in vector_files {
+            std::fs::copy(store.join(file), store.join(format!("{file}.older"))).unwrap();
+        }
+        let second = memory("second");
+        assert_eq!(lib.reconcile(&mem).unwrap(), 1);
+        assert!(lib.save_snapshot(&mem));
+        for file in vector_files {
+            std::fs::rename(store.join(format!("{file}.older")), store.join(file)).unwrap();
+        }
+
+        let mut loaded = Librarian::load_snapshot(&mem, &LexicalEmbedder::default())
+            .expect("newer entries beside older vectors still load");
+        assert!(loaded.contains(&first.0));
+        assert!(!loaded.contains(&second.0), "no vector, so not an entry");
+        assert_eq!(loaded.reconcile(&mem).unwrap(), 1, "and indexed again");
+        let found = loaded.retrieve("second memory to find", 4000, &[], Depth::Summary);
+        assert!(found.items.iter().any(|item| item.cid == second.0));
+        assert!(!store.join("index-snapshot.json.tmp").exists());
     }
 
     #[test]
@@ -1614,6 +2007,79 @@ mod tests {
             only.items.iter().all(|r| r.cid != memo.0),
             "kind filter excludes non-decision matches"
         );
+    }
+
+    #[test]
+    fn pagerank_from_block_index_matches_the_in_memory_baseline() {
+        use crate::index::IndexBackend;
+        let dir = tempfile::tempdir().unwrap();
+        // SQLite backend so block_index is populated on put + backfill.
+        let mem = MemCli::new_with_backend(dir.path(), IndexBackend::Sqlite);
+        let a = mem
+            .put_node(&Node {
+                kind: "memory".to_string(),
+                fields_json: r#"{"text":"alpha egress lock","kind":"reference"}"#.to_string(),
+            })
+            .unwrap();
+        let b = mem
+            .put_node(&Node {
+                kind: "decision".to_string(),
+                fields_json:
+                    r#"{"question":"q","choice":"adopt the egress lock","rationale":"alpha"}"#
+                        .to_string(),
+            })
+            .unwrap();
+        mem.bind("a", &a).unwrap();
+        mem.bind("b", &b).unwrap();
+
+        // On-put already indexed both; exercise the one-time backfill path too.
+        mem.backfill_block_index().unwrap();
+
+        let lib = Librarian::index_all(&mem, LexicalEmbedder::default()).unwrap();
+        let index = mem.open_index().unwrap();
+        let scope = scope_all(&mem).unwrap();
+        assert!(!lib.entries.is_empty());
+
+        // Reconstruct the PageRank graph from block_index, scoped exactly as `build_entry`
+        // does (links restricted to the content scope) — and assert it equals the Librarian's
+        // own in-memory edges for every node.
+        let node_ids: Vec<String> = lib.entries.iter().map(|e| e.cid.clone()).collect();
+        let mut out_edges: HashMap<String, Vec<String>> = HashMap::new();
+        for entry in &lib.entries {
+            let mut from_index: Vec<String> = index
+                .outbound_links_of(&entry.cid)
+                .unwrap()
+                .into_iter()
+                .filter(|target| scope.contains(target))
+                .collect();
+            from_index.sort();
+            let mut from_entry = entry.outbound.clone();
+            from_entry.sort();
+            assert_eq!(
+                from_index, from_entry,
+                "block_index graph edges differ from the Librarian for {}",
+                entry.cid
+            );
+            out_edges.insert(entry.cid.clone(), from_index);
+        }
+
+        // PageRank over the SQL-sourced graph, normalized exactly like `recompute_signals`,
+        // must equal the Librarian's `gravity` (the JSON baseline).
+        let pr = pagerank(&node_ids, &out_edges);
+        let max_pr = pr
+            .values()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .max(f32::EPSILON);
+        for entry in &lib.entries {
+            let sql_gravity = pr.get(&entry.cid).copied().unwrap_or(0.0) / max_pr;
+            assert!(
+                (sql_gravity - entry.gravity).abs() < 1e-5,
+                "gravity mismatch for {}: sql={sql_gravity} baseline={}",
+                entry.cid,
+                entry.gravity
+            );
+        }
     }
 
     #[test]

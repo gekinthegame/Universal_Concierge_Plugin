@@ -198,6 +198,7 @@ pub fn serve_with_options(mem: MemCli, addr: &str, options: GuiOptions) -> CoreR
             std::thread::sleep(std::time::Duration::from_secs(120));
             let _ = compact_mem.gc(&concierge_core::GcPolicy {
                 keep_checkpoints: None,
+                sweep_fresh: false,
             });
             std::thread::sleep(std::time::Duration::from_secs(24 * 60 * 60 - 120));
         });
@@ -459,6 +460,16 @@ harness_capture!(
     copilot_ingest,
     concierge_adapter_copilot::ingest_all
 );
+harness_capture!(
+    "capture-claude-app",
+    claude_app_attached,
+    set_claude_app_attached,
+    claude_app_status_json,
+    concierge_adapter_claude_app::discovery,
+    "claude-app",
+    claude_app_ingest,
+    concierge_adapter_claude_app::ingest_all
+);
 
 /// Where per-file ingest offsets are persisted across relaunches, so a restart
 /// resumes the tail instead of re-scanning every session from byte 0.
@@ -688,6 +699,18 @@ pub(super) fn mutation_copilot_attach(mem: &MemCli, attached: bool) -> Response 
         return Response::error(format!("could not update copilot capture state: {error}"));
     }
     match copilot_status_json(mem) {
+        Ok(body) => Response::json(body),
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+pub(super) fn mutation_claude_app_attach(mem: &MemCli, attached: bool) -> Response {
+    if let Err(error) = set_claude_app_attached(mem, attached) {
+        return Response::error(format!(
+            "could not update claude-app capture state: {error}"
+        ));
+    }
+    match claude_app_status_json(mem) {
         Ok(body) => Response::json(body),
         Err(error) => Response::error(error.to_string()),
     }

@@ -31,6 +31,19 @@ pub fn derive_vault_key(password: &str, salt: &[u8]) -> Result<VaultKey> {
 }
 
 impl VaultKey {
+    /// Seal one small secret (a signing key, say) into opaque bytes.
+    pub fn seal_bytes(&self, plaintext: &[u8]) -> Vec<u8> {
+        self.0.seal(plaintext).to_bytes()
+    }
+
+    /// Open bytes sealed by [`VaultKey::seal_bytes`]. A wrong password or changed
+    /// bytes is an error, never other plaintext.
+    pub fn open_bytes(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(Zeroizing::new(
+            self.0.open(&CipherText::from_bytes(sealed)?)?,
+        ))
+    }
+
     /// Seal a capability set into opaque vault bytes.
     pub fn seal(&self, capabilities: &[Capability]) -> Result<Vec<u8>> {
         let wire: Vec<CapabilityWire> = capabilities.iter().map(Capability::to_wire).collect();
