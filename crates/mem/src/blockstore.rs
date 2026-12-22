@@ -50,9 +50,24 @@ fn unless_absent(done: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
-/// Opened for reading: the owner of a file may set its time even if it is read-only.
+/// On Unix, opened for reading: the owner of a file may set its time even if it is
+/// read-only. On Windows, `SetFileTime` needs FILE_WRITE_ATTRIBUTES on the handle —
+/// a read-only open has only GENERIC_READ, so `set_modified` through it is denied
+/// (os error 5). Ask for exactly that right and nothing more: unlike GENERIC_WRITE
+/// it is granted even on a file whose read-only attribute is set, which keeps the
+/// Unix semantics (the owner may renew a read-only block) on both platforms.
 fn start_age_over(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.set_modified(SystemTime::now())
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        std::fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path)?;
+    file.set_modified(SystemTime::now())
 }
 
 fn cids_in(dir: &Path) -> anyhow::Result<Vec<Cid>> {
@@ -146,8 +161,14 @@ impl LocalBlocks {
         let path = self.root.with_file_name("blocks.lock");
         let held = || -> std::io::Result<std::fs::File> {
             std::fs::create_dir_all(path.parent().unwrap_or(Path::new("")))?;
+            // `read` matters on Windows: `LockFileEx` (what `lock`/`lock_shared`
+            // call) needs GENERIC_READ or GENERIC_WRITE on the handle, and an
+            // append-only open grants neither — every lock would be denied with
+            // "Access is denied. (os error 5)". Unix `flock` takes any descriptor,
+            // which is why this only ever bit on Windows.
             let file = std::fs::File::options()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(&path)?;
             if alone {
@@ -447,6 +468,33 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         file.set_modified(then).unwrap();
         (cid, path)
+    }
+
+    /// Renewal must work on every platform: `set_aside`/`bring_back` and a `put`
+    /// of bytes already kept both go through `start_age_over`. Windows denies
+    /// `set_modified` on a read-only handle (`SetFileTime` wants
+    /// FILE_WRITE_ATTRIBUTES), which broke both paths with os error 5.
+    #[test]
+    fn a_block_can_be_renewed_aside_and_on_a_second_put() {
+        let (_d, bs) = store();
+        let cid = bs.put(b"renewable").unwrap();
+        bs.set_aside(&cid).unwrap();
+        bs.bring_back(&cid).unwrap();
+        assert!(bs.is_kept(&cid));
+        assert_eq!(bs.put(b"renewable").unwrap(), cid, "same bytes, same block");
+        assert!(bs.is_fresh(&cid, Duration::from_secs(60)));
+    }
+
+    /// A turn must actually be takeable, shared and alone. Windows' `LockFileEx`
+    /// refuses a handle that was opened append-only, so `turn` failed there with
+    /// "Access is denied. (os error 5)" and every `put` failed with it; Unix `flock`
+    /// takes any descriptor and so never showed it. Cheap here, and the only guard
+    /// against that coming back on a platform CI does not run.
+    #[test]
+    fn a_turn_can_be_taken_shared_and_alone() {
+        let (_d, bs) = store();
+        drop(bs.turn(false).expect("a turn held with others"));
+        drop(bs.turn(true).expect("a turn held alone"));
     }
 
     /// CL07-R3: `put` says yes only if the block's age really started over.
