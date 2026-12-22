@@ -139,12 +139,12 @@ fn append_line(
         .append(true)
         .open(log_path)?;
     if file.metadata()?.len() != before {
-        file.set_len(before)?; // drop the cut-off record
+        cut_back_to(log_path, before)?; // drop the cut-off record
     }
     let Err(error) = write(&mut file, line.as_bytes()) else {
         return Ok(());
     };
-    match file.set_len(before).and_then(|()| file.sync_data()) {
+    match cut_back_to(log_path, before).and_then(|()| file.sync_data()) {
         Ok(()) => Err(anyhow::anyhow!(
             "the names log could not be written ({error}); it is as it was"
         )),
@@ -153,6 +153,19 @@ fn append_line(
              as it was ({cut}), so the last record may or may not be in it"
         )),
     }
+}
+
+
+/// Truncate the log through its own short-lived write handle. The append handle
+/// cannot do it on Windows: `set_len` needs FILE_WRITE_DATA, and an append-only
+/// handle carries only FILE_APPEND_DATA — the cut was denied there (os error 5),
+/// which broke exactly the two recoveries above. The appends themselves stay on
+/// the append-mode handle, so concurrent writers still land whole lines at the end.
+fn cut_back_to(log_path: &std::path::Path, len: u64) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(log_path)?
+        .set_len(len)
 }
 
 impl NameIndex {
