@@ -11,9 +11,12 @@
 //! its own watcher thread — so one resident crashing or grinding never stalls the others.
 //! The roster is right-sizable per node via `CONCIERGE_RESIDENT_ROSTER`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RESIDENT_BIN_ENV: &str = "CONCIERGE_RESIDENT_BIN";
@@ -76,6 +79,77 @@ const STATUS_STALE_AFTER: Duration = Duration::from_secs(15);
 /// A run shorter than this is treated as a crash loop (back off); longer resets backoff.
 const HEALTHY_RUN: Duration = Duration::from_secs(10);
 
+/// Set once the kernel is shutting down: watcher threads stop restarting, so a
+/// resident killed on the way out is not immediately spawned again.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// The live child of each watcher thread, by roster name. A thread parks in
+/// `child.wait()` and so cannot be asked to kill its own child, and the PID is all
+/// [`stop_all`] needs — the entries are kept here rather than in the thread.
+static CHILDREN: LazyLock<Mutex<HashMap<String, u32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn remember_child(name: &str, pid: u32) {
+    if let Ok(mut children) = CHILDREN.lock() {
+        children.insert(name.to_string(), pid);
+    }
+}
+
+fn forget_child(name: &str) {
+    if let Ok(mut children) = CHILDREN.lock() {
+        children.remove(name);
+    }
+}
+
+/// Stop every supervised resident. Called from the kernel's shutdown path: without it
+/// the residents outlive the only process that supervises them, and survive as orphans
+/// that nothing will ever restart or reap. Closing the GUI still leaves them running —
+/// the kernel is deliberately the long-lived, GUI-independent daemon — but the kernel
+/// going away now takes its city with it.
+pub fn stop_all() {
+    STOPPING.store(true, Ordering::SeqCst);
+    let pids: Vec<(String, u32)> = match CHILDREN.lock() {
+        Ok(children) => children.iter().map(|(n, p)| (n.clone(), *p)).collect(),
+        Err(_) => return,
+    };
+    for (name, pid) in pids {
+        if terminate(pid) {
+            eprintln!("kernel: resident '{name}' (pid {pid}) stopped");
+        }
+        forget_child(&name);
+    }
+}
+
+/// Ask a resident process to go away. Best-effort: a resident that has already exited
+/// is not an error, and shutdown must not block on one that refuses.
+#[cfg(unix)]
+fn terminate(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+}
+
+#[cfg(windows)]
+fn terminate(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // `/T` takes the resident's own children with it; `/F` because a console-less
+    // background process has no window to receive a polite close. Mirrors the way
+    // `process_alive` shells out to `tasklist`.
+    let mut command = Command::new("taskkill");
+    command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResidentStatus {
     role: String,
@@ -108,6 +182,9 @@ pub fn spawn_supervisor() {
 fn supervise_one(bin: &Path, workdir: &Path, name: &str) {
     let mut backoff = BACKOFF_MIN;
     loop {
+        if STOPPING.load(Ordering::SeqCst) {
+            return;
+        }
         if existing_resident_is_adoptable(workdir, name, now_unix()) {
             std::thread::sleep(ADOPT_POLL);
             continue;
@@ -117,7 +194,12 @@ fn supervise_one(bin: &Path, workdir: &Path, name: &str) {
         match spawn_resident(bin, workdir, name) {
             Ok(mut child) => {
                 eprintln!("kernel: resident '{name}' up (pid {})", child.id());
+                remember_child(name, child.id());
                 let _ = child.wait();
+                forget_child(name);
+                if STOPPING.load(Ordering::SeqCst) {
+                    return;
+                }
                 if started.elapsed() >= HEALTHY_RUN {
                     backoff = BACKOFF_MIN;
                 } else {
@@ -139,7 +221,8 @@ fn supervise_one(bin: &Path, workdir: &Path, name: &str) {
 }
 
 fn spawn_resident(bin: &Path, workdir: &Path, name: &str) -> std::io::Result<Child> {
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .arg("--name")
         .arg(name)
         // In the default city the name *is* the role; passed explicitly so a future
@@ -150,8 +233,19 @@ fn spawn_resident(bin: &Path, workdir: &Path, name: &str) -> std::io::Result<Chi
         .arg(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW. A supervised resident is a background process, but on
+        // Windows a console subsystem binary spawned without this flag gets its own
+        // console window — one empty window per roster entry, reopened by the restart
+        // loop as fast as they are closed. The kernel itself is spawned with the
+        // equivalent care in `kernel-client` (DETACHED_PROCESS); residents want
+        // CREATE_NO_WINDOW instead, so they stay children this process can stop.
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn()
 }
 
 /// Locate the `concierge-resident` binary: an explicit env override, otherwise next to

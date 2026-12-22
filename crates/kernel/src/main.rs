@@ -184,6 +184,10 @@ mod daemon {
                 }
                 if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
                     state.save_index_snapshot();
+                    // Before the socket and lockfile go: the residents. They are
+                    // children of this process and nothing else supervises them, so
+                    // exiting without this leaves orphans running with no kernel.
+                    crate::residents::stop_all();
                     let _ = std::fs::remove_file(&sock);
                     let _ = std::fs::remove_file(&lockfile);
                     std::process::exit(0);
