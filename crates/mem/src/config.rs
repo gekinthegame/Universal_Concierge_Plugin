@@ -132,9 +132,14 @@ pub struct ModelsConfig(std::collections::BTreeMap<String, ModelConfig>);
 
 impl Default for ModelsConfig {
     fn default() -> Self {
-        let mut roles = std::collections::BTreeMap::new();
-        roles.insert("concierge".to_string(), ModelConfig::default());
-        Self(roles)
+        // Deliberately empty. Pre-inserting a `concierge` role here would make an
+        // absent config indistinguishable from an explicit `[models.concierge]`, so
+        // `role("concierge")` always answered and the desk's Brain-tab fallback
+        // (desk.rs `brain_fallback`) was unreachable — every fresh install asked
+        // Ollama for the compiled-in default model and got a bare 404. Callers that
+        // want the default regardless go through [`Self::concierge`], which still
+        // falls back to `ModelConfig::default()`.
+        Self(std::collections::BTreeMap::new())
     }
 }
 
