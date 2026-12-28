@@ -123,6 +123,7 @@ pub(super) fn handle_mutation(
         "/api/profile" => mutation_profile(mem, body),
         "/api/compact" => mutation_compact(mem, options),
         "/api/network/create" => mutation_network_create(mem, body),
+        "/api/network/delete" => mutation_network_delete(mem, body),
         "/api/network/revoke" => mutation_network_revoke(mem, body),
         "/api/network/rotate" => mutation_network_rotate(mem, body),
         "/api/network/pair/offer" => mutation_pair_offer(mem),
@@ -266,6 +267,7 @@ fn mutation_label(path: &str) -> Option<&'static str> {
         "/api/petname" => "set a petname",
         "/api/profile" => "updated your contact card",
         "/api/network/create" => "created a network / certificate",
+        "/api/network/delete" => "deleted a private network (this device only)",
         "/api/network/revoke" => "revoked network access",
         "/api/network/rotate" => "rotated a capability key",
         "/api/network/pair/offer" => "minted a device-pairing offer",
@@ -369,7 +371,12 @@ fn mutation_post_message(mem: &MemCli, options: &GuiOptions, body: &str) -> Resp
 /// globally via the DHT (mDNS covers the LAN), and publish the signed envelope to
 /// the recipient's inbox topic. Best-effort — if the peer is offline/unreachable
 /// the message is still recorded locally (store-and-forward is a later stage).
-fn deliver_to_user(mem: &MemCli, options: &GuiOptions, target_username: &str, cid: &Cid) -> bool {
+pub(super) fn deliver_to_user(
+    mem: &MemCli,
+    options: &GuiOptions,
+    target_username: &str,
+    cid: &Cid,
+) -> bool {
     if let Err(error) = ensure_chat_node(mem, options) {
         eprintln!("chat node unavailable: {error}");
         return false;
@@ -2511,11 +2518,66 @@ fn mutation_network_create(mem: &MemCli, body: &str) -> Response {
 
 // ── In-GUI pairing wizard ───────────────────────────────────────────────────────
 // A guided offer → response → grant handshake (copied between the two machines, with a
+/// Forget a private network on this device (the Data Platter's per-network
+/// Delete button). Local only — removing an expired network does not notify
+/// other members; it clears the files that otherwise shadow the live network
+/// in [`preferred_network`]. Returns the refreshed network map.
+fn mutation_network_delete(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let network_id = value
+        .get("network_id")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    if network_id.is_empty() {
+        return Response::bad_request("network_id is required");
+    }
+    match mem.delete_network(&concierge_core::NetworkId(network_id.to_string())) {
+        Ok(()) => to_response(network_json(mem)),
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+/// The network the pairing routes act on when the request names none: the first
+/// (by name) whose descriptor verifies AND whose device membership is currently
+/// valid, then the first whose descriptor verifies, then the first outright.
+/// Plain `networks()[0]` let an expired network that merely sorts first capture
+/// every new pairing attempt until the user deleted it.
+pub(super) fn preferred_network(mem: &MemCli) -> Option<concierge_core::NetworkDescriptor> {
+    let networks = mem.networks().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fully_valid = |descriptor: &concierge_core::NetworkDescriptor| {
+        descriptor.verify().is_ok()
+            && match mem.device_membership(&descriptor.network_id) {
+                Ok(Some(cert)) => {
+                    let revoked = mem
+                        .revocation_set(&descriptor.network_id)
+                        .unwrap_or_default();
+                    verify_membership(&cert, descriptor, now, &revoked).is_ok()
+                }
+                _ => false,
+            }
+    };
+    if let Some(network) = networks.iter().find(|n| fully_valid(n)) {
+        return Some(network.clone());
+    }
+    if let Some(network) = networks.iter().find(|n| n.verify().is_ok()) {
+        return Some(network.clone());
+    }
+    networks.into_iter().next()
+}
+
 // safety phrase to compare). Mirrors the `network pair/respond/approve/accept` CLI flow,
 // so it works regardless of whether the two devices can reach each other yet.
 
 /// Capabilities for a wizard scope preset over the whole store (`all` namespace).
-fn pair_scope_caps(
+pub(super) fn pair_scope_caps(
     network_id: concierge_core::NetworkId,
     scope: &str,
 ) -> (concierge_core::Namespace, Vec<concierge_core::Operation>) {
@@ -2547,13 +2609,12 @@ fn pair_field<T: serde::de::DeserializeOwned>(
 /// Admin side, step 1: mint a one-use offer for this device's network (creating a
 /// default network if none exists). The offer carries no secrets.
 fn mutation_pair_offer(mem: &MemCli) -> Response {
-    let descriptor = match mem.networks() {
-        Ok(mut networks) if !networks.is_empty() => networks.remove(0),
-        Ok(_) => match mem.create_network("home") {
+    let descriptor = match preferred_network(mem) {
+        Some(descriptor) => descriptor,
+        None => match mem.create_network("home") {
             Ok(descriptor) => descriptor,
             Err(error) => return Response::error(error.to_string()),
         },
-        Err(error) => return Response::error(error.to_string()),
     };
     // The rendezvous is where the new device will later look to sync; a sensible default
     // (the user supplies the actual peer address at sync time).
@@ -2625,7 +2686,7 @@ fn mutation_pair_approve(mem: &MemCli, body: &str) -> Response {
         .get("scope")
         .and_then(|s| s.as_str())
         .unwrap_or("full");
-    let Some(descriptor) = mem.networks().ok().and_then(|n| n.into_iter().next()) else {
+    let Some(descriptor) = preferred_network(mem) else {
         return Response::bad_request("no network on this device");
     };
     let (namespace, ops) = pair_scope_caps(descriptor.network_id, scope);
@@ -2677,7 +2738,7 @@ fn mutation_network_revoke(mem: &MemCli, body: &str) -> Response {
     if subject.is_empty() {
         return Response::bad_request("subject id is required");
     }
-    let Some(descriptor) = mem.networks().ok().and_then(|n| n.into_iter().next()) else {
+    let Some(descriptor) = preferred_network(mem) else {
         return Response::bad_request("no network on this device");
     };
     match mem.revoke(&descriptor.network_id, subject) {

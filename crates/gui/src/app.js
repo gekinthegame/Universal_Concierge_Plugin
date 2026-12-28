@@ -1326,6 +1326,16 @@ async function loadNetwork() {
     if (net.is_root) head.append(node("span", "net-pill root", "root"));
     head.append(node("span", "net-pill " + (net.descriptor_valid ? "ok" : "stale"), net.descriptor_valid ? "verified" : "INVALID"));
     head.append(node("span", "net-pill", "epoch " + net.membership_epoch));
+    const del = node("button", "tool-button", "Delete");
+    del.title = "Forget this network on this device (expired networks otherwise block new pairings)";
+    del.style.marginLeft = "auto";
+    del.addEventListener("click", () => safely(async () => {
+      if (!window.confirm('Delete private network "' + net.name + '" from this device? Other members are not notified; an expired network is safe to remove.')) return;
+      await postJson("/api/network/delete", { network_id: net.network_id });
+      await loadNetwork();
+      notice("Network removed from this device.");
+    }));
+    head.append(del);
     card.append(head);
     card.append(Object.assign(node("div", "net-meta", net.network_id), { title: net.network_id }));
 
@@ -1478,6 +1488,7 @@ async function pairJoinWizard() {
 }
 
 // pair-share / pair-join handled by delegation (data-action="pairShare" / "pairJoin").
+
 
 // ── Network discovery map: this node (center) + the peers libp2p discovers around it ──
 let discPoll = null;

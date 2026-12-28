@@ -467,6 +467,98 @@ mod tests {
     }
 
     #[test]
+    fn network_delete_forgets_one_network_and_rejects_unknown_ids() {
+        let (_dir, mem) = store();
+        let opts = GuiOptions::default();
+
+        handle_mutation(&mem, &opts, "/api/network/create", r#"{"name":"expired"}"#);
+        handle_mutation(&mem, &opts, "/api/network/create", r#"{"name":"live"}"#);
+        let map: serde_json::Value =
+            serde_json::from_str(&body(&handle(&mem, "/api/network", ""))).expect("map json");
+        let expired_id = map["networks"]
+            .as_array()
+            .expect("networks array")
+            .iter()
+            .find(|n| n["name"] == "expired")
+            .expect("expired network listed")["network_id"]
+            .as_str()
+            .expect("network id")
+            .to_string();
+
+        let deleted = handle_mutation(
+            &mem,
+            &opts,
+            "/api/network/delete",
+            &format!(r#"{{"network_id":"{expired_id}"}}"#),
+        );
+        assert_eq!(deleted.status, 200);
+        let after = body(&deleted);
+        assert!(
+            !after.contains("expired"),
+            "the deleted network is gone from the map"
+        );
+        assert!(after.contains("live"), "the other network survives");
+
+        // Its certificate/capability files went with the descriptor.
+        let networks_dir = mem.security_dir().expect("security dir").join("networks");
+        let leftovers = std::fs::read_dir(&networks_dir)
+            .expect("networks dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&expired_id))
+            .count();
+        assert_eq!(leftovers, 0, "no files remain for the deleted network");
+
+        // Deleting it again (any unknown id) fails closed instead of passing silently.
+        let again = handle_mutation(
+            &mem,
+            &opts,
+            "/api/network/delete",
+            &format!(r#"{{"network_id":"{expired_id}"}}"#),
+        );
+        assert_ne!(again.status, 200);
+        assert_ne!(
+            handle_mutation(&mem, &opts, "/api/network/delete", r#"{"network_id":""}"#).status,
+            200,
+            "an empty id is refused"
+        );
+    }
+
+    #[test]
+    fn pairing_offer_skips_a_network_whose_descriptor_no_longer_verifies() {
+        let (_dir, mem) = store();
+        let opts = GuiOptions::default();
+
+        // "a-stale" sorts before "b-live", so the old first-by-name pick used it.
+        handle_mutation(&mem, &opts, "/api/network/create", r#"{"name":"a-stale"}"#);
+        handle_mutation(&mem, &opts, "/api/network/create", r#"{"name":"b-live"}"#);
+
+        // Corrupt a-stale's descriptor signature on disk — the shape a dead or
+        // tampered network leaves behind.
+        let networks_dir = mem.security_dir().expect("security dir").join("networks");
+        for entry in std::fs::read_dir(&networks_dir).expect("networks dir").flatten() {
+            let path = entry.path();
+            if !path.to_string_lossy().ends_with(".descriptor.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("descriptor");
+            if !text.contains("a-stale") {
+                continue;
+            }
+            let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+            value["signature"] = serde_json::Value::String("00".repeat(64));
+            std::fs::write(&path, serde_json::to_string(&value).expect("serialize"))
+                .expect("tamper descriptor");
+        }
+
+        let offer = handle_mutation(&mem, &opts, "/api/network/pair/offer", "");
+        assert_eq!(offer.status, 200);
+        assert!(
+            body(&offer).contains("\"network\":\"b-live\""),
+            "the offer must be minted for the verifying network, not the stale one"
+        );
+    }
+
+    #[test]
     fn network_rotate_requires_the_ciphertext_root_and_password_in_the_body() {
         // The rotation crypto is proven in core; here we check the endpoint guards
         // its required fields and never takes the password in the URL.

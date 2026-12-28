@@ -546,6 +546,34 @@ impl MemCli {
         Ok(out)
     }
 
+    /// Forget a private network on **this device**: remove its persisted
+    /// descriptor, device certificate, granted capabilities, and revocation
+    /// ledger. Local only — no other member is notified (cutting a member off
+    /// is `revoke`'s job). The use case is clearing expired networks, whose
+    /// descriptors otherwise sort ahead of the live one and capture the
+    /// pairing routes' default network pick.
+    pub fn delete_network(&self, network_id: &NetworkId) -> CoreResult<()> {
+        let dir = self.networks_dir()?;
+        let descriptor = dir.join(format!("{}.descriptor.json", network_id.0));
+        if !descriptor.exists() {
+            return Err(Error::SecurityPolicy(format!(
+                "no such network {}",
+                network_id.0
+            )));
+        }
+        std::fs::remove_file(&descriptor)
+            .map_err(|e| Error::Io(format!("remove descriptor: {e}")))?;
+        for kind in ["device-cert", "capabilities", "revocations"] {
+            let path = dir.join(format!("{}.{kind}.json", network_id.0));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(format!("remove {kind}: {e}"))),
+            }
+        }
+        Ok(())
+    }
+
     /// This device's membership certificate for `network_id`, if it holds one.
     pub fn device_membership(
         &self,
