@@ -1329,6 +1329,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Unix-permission-driven: simulates failure with mode bits Windows has no
+    /// equivalent for.
+    #[cfg(unix)]
     #[test]
     fn registry_is_versioned_private_and_events_are_recorded() {
         use std::os::unix::fs::PermissionsExt;

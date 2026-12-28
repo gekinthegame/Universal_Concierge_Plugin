@@ -766,6 +766,9 @@ mod tests {
         assert_eq!(mem.settle_journal().unwrap(), 0);
     }
 
+    /// Unix-permission-driven: simulates failure with mode bits Windows has no
+    /// equivalent for.
+    #[cfg(unix)]
     #[test]
     fn a_clean_up_that_cannot_correct_the_journal_sweeps_nothing() {
         use std::os::unix::fs::PermissionsExt;
@@ -784,6 +787,9 @@ mod tests {
         assert!(live(&mem, &old) && !live(&mem, &new));
     }
 
+    /// Unix-permission-driven: simulates failure with mode bits Windows has no
+    /// equivalent for.
+    #[cfg(unix)]
     #[test]
     fn deleting_a_thread_removes_its_name_from_the_index_and_the_journal_together() {
         for backend in BACKENDS {
@@ -820,6 +826,9 @@ mod tests {
         }
     }
 
+    /// Unix-permission-driven: simulates failure with mode bits Windows has no
+    /// equivalent for.
+    #[cfg(unix)]
     #[test]
     fn a_fold_that_fails_after_the_bind_is_written_does_not_fail_the_bind() {
         // CK294-R1, through the core's own bind on the JSON backend.
