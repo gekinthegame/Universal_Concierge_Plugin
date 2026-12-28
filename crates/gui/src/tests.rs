@@ -2520,6 +2520,9 @@ mod tests {
         // The Phase 1 event feed is folded into the bridge as {concierge:"event"}.
         assert!(APP_JS.contains("/api/homestead/events?since="));
         assert!(APP_JS.contains("/api/homestead/residents"));
+        // Per-resident model pickers: the list route and the pin mutation.
+        assert!(APP_JS.contains("/api/homestead/resident-models"));
+        assert!(APP_JS.contains("/api/homestead/resident-model\""));
         assert!(APP_JS.contains("concierge: \"event\""));
     }
 

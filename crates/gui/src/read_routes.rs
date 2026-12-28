@@ -1032,6 +1032,23 @@ pub(super) fn homestead_residents_response(mem: &MemCli) -> Response {
     )
 }
 
+/// `GET /api/homestead/resident-models` — everything the Brain tab's per-resident
+/// model pickers need in one answer: the models the node-local Ollama reports, and
+/// which model each resident is pinned to (`[models.<name>]` in the desk's config).
+/// Ollama down is not an error — `models` is then empty and the picker says so.
+pub(super) fn homestead_resident_models_response(mem: &MemCli) -> Response {
+    let models = concierge_core::brain::installed_models(concierge_core::brain::OLLAMA_ROOT);
+    let assigned = mem.resident_assignments();
+    Response::json(
+        serde_json::json!({
+            "host": concierge_core::brain::OLLAMA_ROOT,
+            "models": models,
+            "assigned": assigned,
+        })
+        .to_string(),
+    )
+}
+
 /// Try the kernel route contract. Returns `None` only when no kernel can be
 /// reached after supervision. A reachable kernel's HTTP-shaped error response is
 /// preserved instead of being masked.

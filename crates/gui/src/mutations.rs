@@ -77,6 +77,7 @@ pub(super) fn handle_mutation(
         "/api/update/rules/pin" => mutation_update_rules_pin(mem, body),
         "/api/update/rules/source" => mutation_update_rules_source(mem, body),
         "/api/brain/model" => mutation_brain_model(mem, body),
+        "/api/homestead/resident-model" => mutation_resident_model(mem, body),
         "/api/set-password" => mutation_set_password(mem, body),
         "/api/authorize-publish" => mutation_authorize_publish(mem, options, body),
         "/api/convert-private" => mutation_convert_private(mem, options, body),
@@ -202,6 +203,7 @@ fn mutation_label(path: &str) -> Option<&'static str> {
         "/api/update/rules/pin" => "pinned a rules publisher key",
         "/api/update/rules/source" => "updated the rules IPNS source",
         "/api/brain/model" => "selected the Brain's active model",
+        "/api/homestead/resident-model" => "picked a resident's model",
         "/api/set-password" => "set the store password",
         "/api/authorize-publish" => "authorized a public publish (egress)",
         "/api/convert-private" => "converted a node to private (encrypted)",
@@ -515,6 +517,32 @@ fn mutation_update_rules_source(mem: &MemCli, body: &str) -> Response {
         return Response::bad_request("rules IPNS name is required");
     }
     match mem.rules_set_source(ipns) {
+        Ok(()) => Response::json(serde_json::json!({ "ok": true }).to_string()),
+        Err(error) => Response::error(error.to_string()),
+    }
+}
+
+/// `POST /api/homestead/resident-model`: pin one resident's desk to a model, or clear
+/// the pin. Body: `{ "name": "<resident>", "model": "<id>" }` — an empty model clears,
+/// so that resident follows the shared setting again. The write lands as
+/// `[models.<name>]` in the desk's config; the desk prefers it over [models.concierge].
+fn mutation_resident_model(mem: &MemCli, body: &str) -> Response {
+    let value = match parse_body(body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let name = value.get("name").and_then(|item| item.as_str()).unwrap_or("");
+    if !is_safe_resident_name(name) {
+        return Response::bad_request("invalid resident name");
+    }
+    let model = match value.get("model").and_then(|item| item.as_str()) {
+        Some(model) if model.len() <= 128 && !model.chars().any(char::is_control) => model,
+        Some(_) => return Response::bad_request("invalid model id"),
+        None => return Response::bad_request("missing required field"),
+    };
+    // The desk reaches the node-local Ollama only; no caller-supplied host, so this
+    // route can never point a resident at an arbitrary URL.
+    match mem.resident_set_model(name, model, concierge_core::brain::OLLAMA_ROOT) {
         Ok(()) => Response::json(serde_json::json!({ "ok": true }).to_string()),
         Err(error) => Response::error(error.to_string()),
     }

@@ -1760,8 +1760,14 @@ function openDesk(name) {
 async function loadBrainResidents() {
   const box = byId("brain-residents");
   if (!box) return;
+  // A rebuild while the user has a model picker open would yank it shut mid-choice —
+  // this pane repolls every 4s, so just skip this tick and catch up on the next.
+  if (box.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
   let residents = [];
   try { residents = (await getJson("/api/homestead/residents")).residents || []; } catch { residents = []; }
+  // Installed models + per-resident pins, for the picker on each row.
+  let picker = { models: [], assigned: {} };
+  try { picker = await getJson("/api/homestead/resident-models"); } catch { /* picker stays empty */ }
   clear(box);
   if (!residents.length) {
     box.append(node("div", "eyebrow", "No residents reporting — the kernel spawns them next to the node (build concierge-resident; CONCIERGE_NO_RESIDENTS=1 keeps them off)."));
@@ -1775,11 +1781,39 @@ async function loadBrainResidents() {
     d.style.background = online ? (r.state === "working" ? "var(--gold, #f0c767)" : "var(--led)") : "var(--faint)";
     d.style.boxShadow = online ? "0 0 8px " + (r.state === "working" ? "var(--gold, #f0c767)" : "var(--led)") : "none";
     head.append(d, node("span", "", (r.name || "resident") + " · " + (online ? (r.state === "working" ? "thinking" : (r.state || "idle")) : "offline")));
+    // Model picker: pin this resident's desk to one installed model, or follow the
+    // shared setting ([models.concierge]/Brain tab). Applies on change.
+    const sel = node("select", "input");
+    sel.style.cssText = "margin-left:auto;flex:0 0 auto;width:auto;max-width:180px;padding:2px 6px;";
+    const models = Array.isArray(picker.models) ? picker.models : [];
+    const pinned = (picker.assigned || {})[r.name] || "";
+    const def = node("option", "", models.length ? "— shared model —" : "— no models reported —");
+    def.value = "";
+    sel.append(def);
+    models.forEach((id) => {
+      const opt = node("option", "", id); opt.value = id;
+      if (id === pinned) opt.selected = true;
+      sel.append(opt);
+    });
+    if (pinned && !models.includes(pinned)) {
+      // Keep a pin visible even when its model is gone from Ollama, so the user can
+      // see and clear it rather than wonder why the desk 404s.
+      const opt = node("option", "", pinned + " (not installed)"); opt.value = pinned;
+      opt.selected = true; sel.append(opt);
+    }
+    sel.disabled = !models.length && !pinned;
+    sel.addEventListener("change", async () => {
+      const name = r.name || "resident";
+      try {
+        await postJson("/api/homestead/resident-model", { name, model: sel.value });
+        notice(sel.value ? name + " now uses " + sel.value + "." : name + " follows the shared model again.");
+      } catch (e) { notice("Model pick failed: " + (e && e.message || e)); }
+    });
     const btn = node("button", "tool-button", "Chat");
     btn.type = "button";
-    btn.style.cssText = "margin-left:auto;width:auto;padding:3px 12px;";
+    btn.style.cssText = "margin-left:8px;width:auto;padding:3px 12px;";
     btn.addEventListener("click", () => openDesk(r.name || "resident"));
-    head.append(btn);
+    head.append(sel, btn);
     // An offline resident's status file is a stale snapshot — don't repeat its old LLM
     // claim; say when it was last seen and what brings residents back.
     const stale = Number(r.stale_for_secs || 0);

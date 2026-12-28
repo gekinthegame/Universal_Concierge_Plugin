@@ -71,7 +71,15 @@ pub fn run_task_with_images(
         cfg.store.root = workdir.join(&cfg.store.root);
     }
     trace::set_verbosity(cfg.trace.verbosity);
-    let concierge_cfg = match cfg.models.role("concierge") {
+    // The resident's own role first ([models.<name>], the Brain tab's per-resident
+    // pick), then the shared [models.concierge], then the Brain tab's engine. So one
+    // node can give coder the heavyweight and clerk the light model, while residents
+    // without a pick keep following the shared setting.
+    let concierge_cfg = match cfg
+        .models
+        .role(resident)
+        .or_else(|| cfg.models.role("concierge"))
+    {
         Some(role) => role.clone(),
         None => brain_fallback(&workdir.join(CONFIG_PATH))?,
     };

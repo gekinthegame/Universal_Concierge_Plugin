@@ -128,6 +128,15 @@ impl OpenAiBaselineProvider {
     }
 }
 
+/// The default node-local Ollama root — what the residents' desks reach for.
+pub const OLLAMA_ROOT: &str = "http://127.0.0.1:11434";
+
+/// Models a local engine reports, for a picker. None/empty when it is not up —
+/// callers render that as "none reported", not as an error.
+pub fn installed_models(base_url: &str) -> Vec<String> {
+    probe_models(base_url).unwrap_or_default()
+}
+
 fn probe_models(base_url: &str) -> Option<Vec<String>> {
     let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
     let resp = client().get(&url).send().ok()?;
@@ -272,6 +281,74 @@ impl crate::binding::MemCli {
         cfg.save_to_project_root(self.working_dir())
             .map_err(Error::Io)
     }
+
+    /// Persist which model one resident's desk routes to: `[models.<name>]` in the
+    /// same config.toml the desk reads (mem's ModelsConfig). Empty clears the
+    /// override, so that resident follows `[models.concierge]`/the Brain tab again.
+    /// The section is edited in place on the raw document — core's typed Config does
+    /// not model `[models]`, and must not start erasing what it does not know.
+    pub fn resident_set_model(&self, name: &str, model: &str, host: &str) -> Result<()> {
+        let path = crate::config::Config::config_path(self.working_dir());
+        let mut document = match std::fs::read_to_string(&path) {
+            Ok(existing) => toml::from_str::<toml::Table>(&existing).map_err(|e| {
+                Error::Io(format!(
+                    "config merge: {} is not valid TOML, refusing to overwrite it: {e}",
+                    path.display()
+                ))
+            })?,
+            Err(_) => toml::Table::new(),
+        };
+        let models = document
+            .entry("models")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let Some(models) = models.as_table_mut() else {
+            return Err(Error::Io("config: [models] is not a table".to_string()));
+        };
+        if model.trim().is_empty() {
+            models.remove(name);
+        } else {
+            let mut role = toml::Table::new();
+            role.insert("provider".into(), toml::Value::String("ollama".into()));
+            role.insert("host".into(), toml::Value::String(host.trim().to_string()));
+            role.insert("name".into(), toml::Value::String(model.trim().to_string()));
+            models.insert(name.to_string(), toml::Value::Table(role));
+        }
+        if models.is_empty() {
+            document.remove("models");
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::Io(format!("config dir create: {e}")))?;
+        }
+        let text = toml::to_string_pretty(&document)
+            .map_err(|e| Error::Io(format!("config serialize: {e}")))?;
+        std::fs::write(&path, text)
+            .map_err(|e| Error::Io(format!("config write ({}): {e}", path.display())))
+    }
+
+    /// Each resident's configured model, by role name: the `[models.*]` table of the
+    /// desk's config, minus the shared roles (`concierge`, `worker`, `cleanup`).
+    /// Absent file or section is just "no overrides".
+    pub fn resident_assignments(&self) -> std::collections::BTreeMap<String, String> {
+        let path = crate::config::Config::config_path(self.working_dir());
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Default::default();
+        };
+        let Ok(document) = toml::from_str::<toml::Table>(&text) else {
+            return Default::default();
+        };
+        let Some(models) = document.get("models").and_then(|value| value.as_table()) else {
+            return Default::default();
+        };
+        models
+            .iter()
+            .filter(|(role, _)| !matches!(role.as_str(), "concierge" | "worker" | "cleanup"))
+            .filter_map(|(role, value)| {
+                let name = value.get("name")?.as_str()?;
+                Some((role.clone(), name.to_string()))
+            })
+            .collect()
+    }
 }
 
 /// Cheap host:port comparison so "embedder points at the connected engine" doesn't
@@ -327,6 +404,48 @@ mod tests {
         let b = p.baseline();
         assert!(!b.up);
         assert!(p.rich().is_none());
+    }
+
+    #[test]
+    fn a_resident_model_pin_round_trips_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        // A hand-written config with sections the pin must not disturb.
+        let path = dir.path().join(".concierge").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[identity]
+kind = \"ai\"
+
+[models.concierge]
+provider = \"ollama\"
+name = \"shared\"
+",
+        )
+        .unwrap();
+        let mem = crate::MemCli::new(dir.path());
+
+        mem.resident_set_model("coder", "qwen3.8:27b", OLLAMA_ROOT).unwrap();
+        let saved: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["models"]["coder"]["name"].as_str(), Some("qwen3.8:27b"));
+        assert_eq!(saved["models"]["coder"]["provider"].as_str(), Some("ollama"));
+        assert_eq!(saved["models"]["coder"]["host"].as_str(), Some(OLLAMA_ROOT));
+        // Sections the pin does not own survive.
+        assert_eq!(saved["models"]["concierge"]["name"].as_str(), Some("shared"));
+        assert_eq!(saved["identity"]["kind"].as_str(), Some("ai"));
+        // Assignments report the pin and leave the shared roles out.
+        let assigned = mem.resident_assignments();
+        assert_eq!(assigned.get("coder").map(String::as_str), Some("qwen3.8:27b"));
+        assert!(!assigned.contains_key("concierge"));
+
+        // Clearing removes the pin and only the pin.
+        mem.resident_set_model("coder", "", OLLAMA_ROOT).unwrap();
+        let saved: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved["models"].get("coder").is_none());
+        assert_eq!(saved["models"]["concierge"]["name"].as_str(), Some("shared"));
+        assert!(mem.resident_assignments().is_empty());
     }
 
     #[test]
