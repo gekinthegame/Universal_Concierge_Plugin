@@ -126,22 +126,17 @@ impl Default for ModelConfig {
 /// front); extra roles (e.g. `worker`) are optional. A single-model setup is
 /// just one `[models.concierge]` block. Providers are pluggable behind the
 /// `Model` trait — `provider` selects which one builds a role.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// The default is deliberately NO roles. Pre-inserting a `concierge` role would
+/// make an absent config indistinguishable from an explicit `[models.concierge]`,
+/// so `role("concierge")` always answered and the desk's Brain-tab fallback
+/// (desk.rs `brain_fallback`) was unreachable — every fresh install asked Ollama
+/// for the compiled-in default model and got a bare 404. Callers that want the
+/// default regardless go through [`Self::concierge`], which still falls back to
+/// `ModelConfig::default()`.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(transparent)]
 pub struct ModelsConfig(std::collections::BTreeMap<String, ModelConfig>);
-
-impl Default for ModelsConfig {
-    fn default() -> Self {
-        // Deliberately empty. Pre-inserting a `concierge` role here would make an
-        // absent config indistinguishable from an explicit `[models.concierge]`, so
-        // `role("concierge")` always answered and the desk's Brain-tab fallback
-        // (desk.rs `brain_fallback`) was unreachable — every fresh install asked
-        // Ollama for the compiled-in default model and got a bare 404. Callers that
-        // want the default regardless go through [`Self::concierge`], which still
-        // falls back to `ModelConfig::default()`.
-        Self(std::collections::BTreeMap::new())
-    }
-}
 
 impl ModelsConfig {
     /// The always-present conversational front. Falls back to defaults if the

@@ -461,6 +461,7 @@ mod tests {
         assert_eq!(bs.get(&cid).unwrap(), data);
     }
 
+    #[cfg(unix)] // only the Unix-permission tests below age blocks this way
     fn aged(bs: &LocalBlocks, data: &[u8]) -> (Cid, PathBuf) {
         let cid = bs.put(data).unwrap();
         let path = bs.path_for(&cid);
