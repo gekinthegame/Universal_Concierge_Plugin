@@ -38,6 +38,7 @@ mod geoip;
 mod mutations;
 mod office;
 mod office_progress;
+mod pair_wire;
 mod read_routes;
 mod server;
 
@@ -853,6 +854,7 @@ pub fn handle_with_options(
         "/api/canvas/draft" => canvas_draft_get(mem),
         "/api/canvas/signal" => canvas_signal_get(options, query),
         "/api/requests" => to_response(requests_json(mem)),
+        "/api/network/pair/wire" => to_response(pair_wire::wire_state_json(mem)),
         "/api/contacts" => to_response(contacts_json(mem)),
         "/api/profile" => to_response(profile_json(mem)),
         "/api/resolve" => resolve_response(mem, query),

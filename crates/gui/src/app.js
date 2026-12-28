@@ -175,6 +175,7 @@ const ACTIONS = {
   hotManage: () => safely(loadHotManager),
   bookmarksSync: () => quietly(bookmarksSync),
   refreshTree: () => quietly(loadGraphTree),
+  pairInvite: () => safely(pairInviteWizard),
   pairShare: () => safely(pairShareWizard),
   pairJoin: () => safely(pairJoinWizard),
   networkCreate: () => safely(networkCreate),
@@ -1312,6 +1313,7 @@ function openIngestModal() {
 // Phase N · Phase H — the Private Network Map: identity hierarchy, networks, this
 // device's scopes + their validity, epoch health, and who is revoked.
 async function loadNetwork() {
+  quietly(loadPairWire);
   let data;
   try { data = await getJson("/api/network"); } catch { return; }
   const idBar = byId("network-identity"); clear(idBar);
@@ -1489,6 +1491,97 @@ async function pairJoinWizard() {
 
 // pair-share / pair-join handled by delegation (data-action="pairShare" / "pairJoin").
 
+// ── Wire pairing: the same offer → response → grant exchange, ferried over the
+// DM plane to a peer you already message — no copy-paste. The safety phrase is
+// still the MITM check: a human compares it across both screens before the
+// grant is issued (admin) or accepted (joiner). ──
+async function loadPairWire() {
+  const box = byId("pair-wire"); if (!box) return;
+  let data; try { data = await getJson("/api/network/pair/wire"); } catch { return; }
+  clear(box);
+  (data.cards || []).forEach(c => {
+    const card = node("div", "net-card");
+    const peer = (c.peer || "").slice(0, 16) + "…";
+    const phraseRow = () => {
+      const row = node("div", "net-cap");
+      row.append(node("span", "net-pill", "safety phrase"));
+      const b = node("b", "", c.phrase);
+      b.title = "Compare with the other machine's screen — continue only if they match";
+      row.append(b);
+      return row;
+    };
+    if (c.kind === "invite") {
+      card.append(node("div", "", "📨 " + peer + " invites this device into their private network."));
+      const btn = node("button", "tool-button", "Accept invitation");
+      btn.addEventListener("click", () => safely(async () => {
+        const r = await postJson("/api/network/pair/wire/respond", { peer: c.peer, offer_id: c.offer_id });
+        notice("Response sent. Safety phrase: " + r.phrase + " — it must match the other machine's screen before they approve.");
+        await loadPairWire();
+      }));
+      card.append(btn);
+    } else if (c.kind === "approve") {
+      card.append(node("div", "", "🔑 " + peer + " answered your invitation to \"" + (c.network || "your network") + "\"."));
+      card.append(phraseRow());
+      const scope = document.createElement("select"); scope.className = "input";
+      [["full", "Full sync (read + write)"], ["read", "Read-only"]].forEach(([v, label]) => {
+        const o = document.createElement("option"); o.value = v; o.textContent = label; scope.append(o);
+      });
+      const btn = node("button", "tool-button", "Phrases match — approve");
+      btn.addEventListener("click", () => safely(async () => {
+        await postJson("/api/network/pair/wire/approve", { peer: c.peer, offer_id: c.offer_id, scope: scope.value });
+        notice("Grant sent — the other device confirms the same phrase to finish joining.");
+        await loadPairWire();
+      }));
+      card.append(scope, btn);
+    } else if (c.kind === "confirm") {
+      card.append(node("div", "", "✅ " + peer + " approved this device for \"" + (c.network || "their network") + "\"."));
+      card.append(phraseRow());
+      const btn = node("button", "tool-button", "Phrases match — join network");
+      btn.addEventListener("click", () => safely(async () => {
+        const r = await postJson("/api/network/pair/wire/accept", { peer: c.peer, offer_id: c.offer_id });
+        notice("Joined \"" + r.network + "\".");
+        await loadPairWire();
+        await loadNetwork();
+      }));
+      card.append(btn);
+    } else if (c.kind === "waiting") {
+      card.append(node("div", "net-meta", c.side === "admin"
+        ? "⏳ Invitation sent to " + peer + " — waiting for them to accept (invitations expire after 10 minutes)."
+        : "⏳ Waiting for " + peer + " to compare phrases and approve."));
+    }
+    box.append(card);
+  });
+}
+
+async function pairInviteWizard() {
+  const { overlay, body } = pairOverlay("📨 Invite a connected peer");
+  let data; try { data = await getJson("/api/contacts"); } catch { data = {}; }
+  const list = data.contacts || [];
+  if (!list.length) {
+    pairStep(body, node("div", "review", "No approved peers yet — message the other computer once so it becomes a contact, or use 📲 Pair a device for the copy-paste flow."));
+    return;
+  }
+  const pick = document.createElement("select"); pick.className = "input";
+  list.forEach(c => {
+    const o = document.createElement("option");
+    o.value = c.username;
+    o.textContent = c.name || ((c.username || "").slice(0, 20) + "…");
+    pick.append(o);
+  });
+  const go = node("button", "pbtn ckpt-load", "Send invitation ▸");
+  go.addEventListener("click", () => safely(async () => {
+    const r = await postJson("/api/network/pair/invite", { peer: pick.value });
+    const done = node("button", "pbtn", "Done");
+    done.addEventListener("click", () => overlay.remove());
+    pairStep(body,
+      node("div", "review", "Invitation for network \"" + r.network + "\" sent" + (r.delivered ? "" : " (queued — it delivers when the peer comes online)") + ". On the other computer: open the Network tab, accept the invitation, then compare the safety phrase shown on both screens."),
+      done);
+    quietly(loadPairWire);
+  }));
+  pairStep(body,
+    node("div", "review", "Send a private-network invitation over your existing peer connection — no copy-paste. The safety-phrase comparison still happens on both screens. Pick the device:"),
+    pick, go);
+}
 
 // ── Network discovery map: this node (center) + the peers libp2p discovers around it ──
 let discPoll = null;

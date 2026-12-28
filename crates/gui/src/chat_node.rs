@@ -9,6 +9,12 @@ use super::*;
 /// [`MemCli::accept_message`]. Best-effort: a failure to start is surfaced to the
 /// caller but never panics the request.
 pub(super) fn ensure_chat_node(mem: &MemCli, options: &GuiOptions) -> Result<(), String> {
+    // Test kill switch, mirroring CONCIERGE_NO_KERNEL: route tests must never
+    // spawn a real libp2p node (ports, mDNS). Callers already treat a chat-node
+    // failure as "record locally, deliver later", so this degrades cleanly.
+    if std::env::var_os("CONCIERGE_NO_CHAT").is_some() {
+        return Err("chat node disabled (CONCIERGE_NO_CHAT)".to_string());
+    }
     let mut guard = options
         .chat
         .lock()

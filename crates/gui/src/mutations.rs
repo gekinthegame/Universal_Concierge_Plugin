@@ -127,6 +127,14 @@ pub(super) fn handle_mutation(
         "/api/network/revoke" => mutation_network_revoke(mem, body),
         "/api/network/rotate" => mutation_network_rotate(mem, body),
         "/api/network/pair/offer" => mutation_pair_offer(mem),
+        "/api/network/pair/invite" => pair_wire::mutation_pair_invite(mem, options, body),
+        "/api/network/pair/wire/respond" => {
+            pair_wire::mutation_pair_wire_respond(mem, options, body)
+        }
+        "/api/network/pair/wire/approve" => {
+            pair_wire::mutation_pair_wire_approve(mem, options, body)
+        }
+        "/api/network/pair/wire/accept" => pair_wire::mutation_pair_wire_accept(mem, body),
         "/api/network/pair/respond" => mutation_pair_respond(mem, body),
         "/api/network/pair/phrase" => mutation_pair_phrase(body),
         "/api/network/pair/approve" => mutation_pair_approve(mem, body),
@@ -271,6 +279,10 @@ fn mutation_label(path: &str) -> Option<&'static str> {
         "/api/network/revoke" => "revoked network access",
         "/api/network/rotate" => "rotated a capability key",
         "/api/network/pair/offer" => "minted a device-pairing offer",
+        "/api/network/pair/invite" => "sent a pairing invitation to a connected peer",
+        "/api/network/pair/wire/respond" => "accepted a pairing invitation (response sent)",
+        "/api/network/pair/wire/approve" => "approved a device pairing (scoped grant sent)",
+        "/api/network/pair/wire/accept" => "joined a network (wire pairing completed)",
         "/api/network/pair/approve" => "approved a device pairing (scoped grant)",
         "/api/network/pair/accept" => "joined a network (pairing accepted)",
         // /api/message logs its own delivered/queued line; /api/canvas/* signalling is too noisy.

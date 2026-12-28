@@ -40,6 +40,30 @@ mod tests {
         }
     }
 
+    /// RAII: disable the libp2p chat node (`CONCIERGE_NO_CHAT=1`) while holding `ENV_LOCK`,
+    /// so wire-pairing/message routes record locally instead of spawning a real node
+    /// (ports, mDNS) inside a test. Callers treat the failure as "queued for later".
+    struct ChatOff {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl ChatOff {
+        fn on() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = std::env::var_os("CONCIERGE_NO_CHAT");
+            std::env::set_var("CONCIERGE_NO_CHAT", "1");
+            Self { _lock: lock, prev }
+        }
+    }
+    impl Drop for ChatOff {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(value) => std::env::set_var("CONCIERGE_NO_CHAT", value),
+                None => std::env::remove_var("CONCIERGE_NO_CHAT"),
+            }
+        }
+    }
+
     fn canvas_project(mem: &MemCli, name: &str) -> std::path::PathBuf {
         let path = mem.store_dir().unwrap().join("canvas").join(name);
         std::fs::create_dir_all(&path).expect("canvas project dir");
@@ -520,6 +544,111 @@ mod tests {
             handle_mutation(&mem, &opts, "/api/network/delete", r#"{"network_id":""}"#).status,
             200,
             "an empty id is refused"
+        );
+    }
+
+    #[test]
+    fn wire_pairing_completes_over_the_dm_plane() {
+        let _chat_off = ChatOff::on();
+        let (_dir_a, admin) = store();
+        let (_dir_b, joiner) = store();
+        let opts = GuiOptions::default();
+        let a_user = admin.identity().expect("admin id").agent_id().0;
+        let b_user = joiner.identity().expect("joiner id").agent_id().0;
+        admin.add_contact(&b_user).expect("admin approves joiner");
+        joiner.add_contact(&a_user).expect("joiner approves admin");
+
+        // The transport, in miniature: copy every signed envelope in the shared
+        // DM room from one store into the other (idempotent, like gossip replay).
+        let room = dm_room_id(&a_user, &b_user);
+        let ferry = |from: &MemCli, to: &MemCli| {
+            for (_cid, env) in from.room_thread(&room).expect("thread") {
+                let json = serde_json::to_string(&env).expect("envelope json");
+                let _ = to.accept_message(&json);
+            }
+        };
+
+        // 1. The admin invites the joiner (network + one-use offer minted, DM'd).
+        let invited = handle_mutation(
+            &admin,
+            &opts,
+            "/api/network/pair/invite",
+            &format!(r#"{{"peer":"{b_user}"}}"#),
+        );
+        assert_eq!(invited.status, 200, "{}", body(&invited));
+        let invited_json: serde_json::Value =
+            serde_json::from_str(&body(&invited)).expect("invite json");
+        let offer_id = invited_json["offer_id"].as_str().expect("offer id").to_string();
+        assert!(
+            body(&handle(&admin, "/api/network/pair/wire", "")).contains("\"waiting\""),
+            "admin sees the invitation pending"
+        );
+
+        ferry(&admin, &joiner);
+
+        // 2. The joiner sees the invitation card and accepts it.
+        let cards = body(&handle(&joiner, "/api/network/pair/wire", ""));
+        assert!(cards.contains("\"invite\""), "joiner sees the invitation: {cards}");
+        let responded = handle_mutation(
+            &joiner,
+            &opts,
+            "/api/network/pair/wire/respond",
+            &format!(r#"{{"peer":"{a_user}","offer_id":"{offer_id}"}}"#),
+        );
+        assert_eq!(responded.status, 200, "{}", body(&responded));
+        let phrase_joiner = serde_json::from_str::<serde_json::Value>(&body(&responded))
+            .expect("respond json")["phrase"]
+            .as_str()
+            .expect("phrase")
+            .to_string();
+
+        ferry(&joiner, &admin);
+
+        // 3. The admin's approve card derives the SAME safety phrase (the SAS
+        //    both humans compare — the MITM defense the wire changes nothing about).
+        let state: serde_json::Value =
+            serde_json::from_str(&body(&handle(&admin, "/api/network/pair/wire", "")))
+                .expect("wire state");
+        let card = state["cards"]
+            .as_array()
+            .expect("cards")
+            .iter()
+            .find(|c| c["kind"] == "approve")
+            .expect("approve card");
+        assert_eq!(
+            card["phrase"].as_str().expect("admin phrase"),
+            phrase_joiner,
+            "both sides compare one phrase"
+        );
+
+        // 4. Phrases match → approve with full scope; the grant rides back.
+        let approved = handle_mutation(
+            &admin,
+            &opts,
+            "/api/network/pair/wire/approve",
+            &format!(r#"{{"peer":"{b_user}","offer_id":"{offer_id}","scope":"full"}}"#),
+        );
+        assert_eq!(approved.status, 200, "{}", body(&approved));
+
+        ferry(&admin, &joiner);
+
+        // 5. The joiner confirms and is now a verified member of the network.
+        let cards = body(&handle(&joiner, "/api/network/pair/wire", ""));
+        assert!(cards.contains("\"confirm\""), "joiner sees the grant: {cards}");
+        let accepted = handle_mutation(
+            &joiner,
+            &opts,
+            "/api/network/pair/wire/accept",
+            &format!(r#"{{"peer":"{a_user}","offer_id":"{offer_id}"}}"#),
+        );
+        assert_eq!(accepted.status, 200, "{}", body(&accepted));
+        let map = body(&handle(&joiner, "/api/network", ""));
+        assert!(map.contains("home"), "joiner holds the network: {map}");
+        assert!(map.contains("\"valid\":true"), "membership verifies: {map}");
+        // The finished handshake leaves no pending card on the joiner.
+        assert_eq!(
+            body(&handle(&joiner, "/api/network/pair/wire", "")),
+            r#"{"cards":[]}"#
         );
     }
 

@@ -252,10 +252,12 @@
         </div>
         <div class="messenger-tools">
           <button id="network-new" data-action="open" data-modal="newnet-modal" data-onopen="focusNetworkName" class="tool-button">New network</button>
+          <button id="pair-invite" data-action="pairInvite" class="tool-button" title="Invite a peer you already message — the pairing exchange travels over the connection, no copy-paste">📨 Invite a connected peer</button>
           <button id="pair-share" data-action="pairShare" class="tool-button" title="Share this node with your other computer — generate a pairing offer">📲 Pair a device</button>
           <button id="pair-join" data-action="pairJoin" class="tool-button" title="Join a network from another computer with a pairing offer">🔗 Join a network</button>
         </div>
         <div class="eyebrow">Your private mesh. Each device keeps its own key — pairing never copies a secret. Private sync is capability-scoped and never authorizes public publication. Revoking advances the membership epoch; re-grant remaining devices.</div>
+        <div id="pair-wire"></div>
         <div id="network-identity" class="net-identity"></div>
         <div id="network-map"></div>
       </div>
