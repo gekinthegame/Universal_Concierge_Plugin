@@ -70,10 +70,9 @@ use read_routes::{
     activity_response, blob_response, checkpoints_response, egress_plan_response, graph_response,
     homestead_desk_response, homestead_events_response, homestead_forge_response,
     homestead_lands_response, homestead_resident_models_response, homestead_residents_response,
-    homestead_workspace_response,
-    hot_pins_response, me_response, meta_response, names_response, network_json, peers_response,
-    privacy_response, record_response, resolve_response, rooms_json, search_response,
-    stats_response, thread_response,
+    homestead_workspace_response, hot_pins_response, me_response, meta_response, names_response,
+    network_json, peers_response, privacy_response, record_response, resolve_response, rooms_json,
+    search_response, stats_response, thread_response,
 };
 use server::{
     aider_ingest, aider_status_json, antigravity_ingest, antigravity_status_json,

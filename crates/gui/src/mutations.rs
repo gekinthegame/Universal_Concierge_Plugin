@@ -531,7 +531,10 @@ fn mutation_resident_model(mem: &MemCli, body: &str) -> Response {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let name = value.get("name").and_then(|item| item.as_str()).unwrap_or("");
+    let name = value
+        .get("name")
+        .and_then(|item| item.as_str())
+        .unwrap_or("");
     if !is_safe_resident_name(name) {
         return Response::bad_request("invalid resident name");
     }

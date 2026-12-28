@@ -425,26 +425,40 @@ name = \"shared\"
         .unwrap();
         let mem = crate::MemCli::new(dir.path());
 
-        mem.resident_set_model("coder", "qwen3.8:27b", OLLAMA_ROOT).unwrap();
-        let saved: toml::Table =
-            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["models"]["coder"]["name"].as_str(), Some("qwen3.8:27b"));
-        assert_eq!(saved["models"]["coder"]["provider"].as_str(), Some("ollama"));
+        mem.resident_set_model("coder", "qwen3.8:27b", OLLAMA_ROOT)
+            .unwrap();
+        let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["models"]["coder"]["name"].as_str(),
+            Some("qwen3.8:27b")
+        );
+        assert_eq!(
+            saved["models"]["coder"]["provider"].as_str(),
+            Some("ollama")
+        );
         assert_eq!(saved["models"]["coder"]["host"].as_str(), Some(OLLAMA_ROOT));
         // Sections the pin does not own survive.
-        assert_eq!(saved["models"]["concierge"]["name"].as_str(), Some("shared"));
+        assert_eq!(
+            saved["models"]["concierge"]["name"].as_str(),
+            Some("shared")
+        );
         assert_eq!(saved["identity"]["kind"].as_str(), Some("ai"));
         // Assignments report the pin and leave the shared roles out.
         let assigned = mem.resident_assignments();
-        assert_eq!(assigned.get("coder").map(String::as_str), Some("qwen3.8:27b"));
+        assert_eq!(
+            assigned.get("coder").map(String::as_str),
+            Some("qwen3.8:27b")
+        );
         assert!(!assigned.contains_key("concierge"));
 
         // Clearing removes the pin and only the pin.
         mem.resident_set_model("coder", "", OLLAMA_ROOT).unwrap();
-        let saved: toml::Table =
-            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved["models"].get("coder").is_none());
-        assert_eq!(saved["models"]["concierge"]["name"].as_str(), Some("shared"));
+        assert_eq!(
+            saved["models"]["concierge"]["name"].as_str(),
+            Some("shared")
+        );
         assert!(mem.resident_assignments().is_empty());
     }
 

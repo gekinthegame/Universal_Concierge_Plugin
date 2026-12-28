@@ -155,7 +155,6 @@ fn append_line(
     }
 }
 
-
 /// Truncate the log through its own short-lived write handle. The append handle
 /// cannot do it on Windows: `set_len` needs FILE_WRITE_DATA, and an append-only
 /// handle carries only FILE_APPEND_DATA — the cut was denied there (os error 5),
