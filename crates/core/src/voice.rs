@@ -106,8 +106,12 @@ pub fn status_for_dir(dir: &Path) -> VoiceStatus {
 fn npz_voice_names(path: &Path) -> Result<Vec<String>> {
     let file = std::fs::File::open(path)
         .map_err(|e| Error::Io(format!("voices file open ({}): {e}", path.display())))?;
-    let archive = zip::ZipArchive::new(file)
-        .map_err(|e| Error::Io(format!("voices file is not an npz ({}): {e}", path.display())))?;
+    let archive = zip::ZipArchive::new(file).map_err(|e| {
+        Error::Io(format!(
+            "voices file is not an npz ({}): {e}",
+            path.display()
+        ))
+    })?;
     let mut names: Vec<String> = archive
         .file_names()
         .filter_map(|n| n.strip_suffix(".npy"))
@@ -123,8 +127,12 @@ fn npz_voice_names(path: &Path) -> Result<Vec<String>> {
 fn npz_voices(path: &Path) -> Result<BTreeMap<String, (usize, Vec<f32>)>> {
     let file = std::fs::File::open(path)
         .map_err(|e| Error::Io(format!("voices file open ({}): {e}", path.display())))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| Error::Io(format!("voices file is not an npz ({}): {e}", path.display())))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        Error::Io(format!(
+            "voices file is not an npz ({}): {e}",
+            path.display()
+        ))
+    })?;
     let names: Vec<String> = archive.file_names().map(str::to_string).collect();
     let mut voices = BTreeMap::new();
     for entry_name in names {
@@ -523,7 +531,9 @@ mod tests {
             let dir = stub_dir();
             let kokoro = Kokoro::load(dir.path()).expect("load");
             assert_eq!(kokoro.voices(), vec!["af_bella", "af_heart"]);
-            let wav = kokoro.synthesize("Hello office", "af_heart", 1.0).expect("wav");
+            let wav = kokoro
+                .synthesize("Hello office", "af_heart", 1.0)
+                .expect("wav");
             assert_eq!(&wav[..4], b"RIFF");
             // Stub rule: 240 samples per token. "Hello office" = 12 vocab
             // chars + 2 pads.
@@ -538,8 +548,13 @@ mod tests {
             // af_heart's style mean is positive, so samples are positive; the
             // style input demonstrably reaches the output.
             let sample = i16::from_le_bytes([wav[44], wav[45]]);
-            assert!(sample > 0, "style mean should drive sample sign, got {sample}");
-            let bella = kokoro.synthesize("Hello office", "af_bella", 1.0).expect("wav");
+            assert!(
+                sample > 0,
+                "style mean should drive sample sign, got {sample}"
+            );
+            let bella = kokoro
+                .synthesize("Hello office", "af_bella", 1.0)
+                .expect("wav");
             let sample = i16::from_le_bytes([bella[44], bella[45]]);
             assert!(sample < 0, "af_bella's negative style mean, got {sample}");
         }
@@ -548,10 +563,19 @@ mod tests {
         fn the_section_six_caps_hold() {
             let dir = stub_dir();
             let kokoro = Kokoro::load(dir.path()).expect("load");
-            assert!(kokoro.synthesize("hi", "af_nobody", 1.0).is_err(), "unknown voice");
+            assert!(
+                kokoro.synthesize("hi", "af_nobody", 1.0).is_err(),
+                "unknown voice"
+            );
             let oversized = "a".repeat(MAX_TEXT_BYTES + 1);
-            assert!(kokoro.synthesize(&oversized, "af_heart", 1.0).is_err(), "text cap");
-            assert!(kokoro.synthesize("№", "af_heart", 1.0).is_err(), "nothing speakable");
+            assert!(
+                kokoro.synthesize(&oversized, "af_heart", 1.0).is_err(),
+                "text cap"
+            );
+            assert!(
+                kokoro.synthesize("№", "af_heart", 1.0).is_err(),
+                "nothing speakable"
+            );
             // Speed is clamped, not refused: 99.0 synthesizes as 2.0.
             assert!(kokoro.synthesize("hi", "af_heart", 99.0).is_ok());
         }
@@ -569,7 +593,10 @@ mod tests {
             let wav = kokoro
                 .synthesize("Welcome to the gekedu office.", "af_heart", 1.0)
                 .expect("narration");
-            assert!(wav.len() > 44 + SAMPLE_RATE as usize / 2, "at least a quarter second");
+            assert!(
+                wav.len() > 44 + SAMPLE_RATE as usize / 2,
+                "at least a quarter second"
+            );
         }
     }
 }
