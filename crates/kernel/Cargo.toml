@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 # semantic-embed bakes the in-process on-node embedder (fastembed/ONNX → Nomic) into the
 # binary; it only *activates* when the Sidekick/Kubo node is enabled (MemCli::librarian_embedder).
-concierge-core = { path = "../core", features = ["semantic-embed"] }
+concierge-core = { path = "../core", features = ["semantic-embed", "voice"] }
 # The dependency-light client library (wire protocol, framing, client, path helpers).
 # The daemon builds on these; the crate re-exports them as `concierge_kernel::*`.
 concierge-kernel-client = { path = "../kernel-client" }

@@ -63,6 +63,7 @@ pub mod sync;
 pub mod synthesis;
 pub mod update;
 pub mod vector;
+pub mod voice;
 pub mod wallet;
 pub mod youtube;
 
@@ -81,7 +82,7 @@ pub use capability::{
 pub use compiler::{ContextCompiler, TrustedAuthority};
 pub use config::{
     BrainConfig, CheckpointConfig, Config, HostConfig, IdentityConfig, InjectionConfig,
-    LibrarianConfig, StoreConfig, UpdateConfig, CONFIG_PATH,
+    LibrarianConfig, StoreConfig, UpdateConfig, VoiceConfig, CONFIG_PATH,
 };
 pub use connectors::{
     federate, ConnectorRegistry, ExternalConnector, ExternalHit, ExternalSource,
@@ -155,6 +156,9 @@ pub use update::{
     AppUpdateStatus, Freshness, Manifest, RefreshOutcome, ReleaseInfo, RulesChannel, RulesStatus,
     StagedUpdate, UpdateError,
 };
+#[cfg(feature = "voice")]
+pub use voice::Kokoro;
+pub use voice::{status_for_dir, voices_dir, wav_from_f32, VoiceStatus, MAX_TEXT_BYTES};
 pub use youtube::{
     UploadRequest, VideoMetadata, YouTubeCreds, YouTubeStatus, YouTubeUploadReceipt, YtError,
 };

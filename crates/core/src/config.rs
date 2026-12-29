@@ -24,6 +24,7 @@ pub struct Config {
     pub update: UpdateConfig,
     pub brain: BrainConfig,
     pub network: NetworkConfig,
+    pub voice: VoiceConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -234,6 +235,27 @@ impl Default for BrainConfig {
     }
 }
 
+/// Voice v1 (docs/voice-v1-kokoro-plan.md §3): which voice narrates by default
+/// and where the Kokoro files live. Per-resident voices are v2
+/// (`[voices.<name>]`), deliberately not modelled yet.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// The voice used when a caller names none (plan default: `af_heart`).
+    pub default_voice: String,
+    /// Override for the voices directory; `None` = `<store root>/voices/kokoro`.
+    pub dir: Option<PathBuf>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            default_voice: "af_heart".to_string(),
+            dir: None,
+        }
+    }
+}
+
 /// Peer-discovery / rendezvous wiring (Network tab). The always-on "original"
 /// Concierge can act as the shared **rendezvous point**, and every other node
 /// registers + discovers against it so peers find each other beyond the LAN
@@ -336,6 +358,8 @@ mod tests {
         assert_eq!(cfg.store.root, PathBuf::from(".concierge"));
         assert_eq!(cfg.host.id, "default");
         assert_eq!(cfg.host.adapter, "jsonl");
+        assert_eq!(cfg.voice.default_voice, "af_heart");
+        assert!(cfg.voice.dir.is_none());
         assert!(cfg.checkpoint.auto);
         assert_eq!(cfg.checkpoint.every_turns, 1);
         assert!(cfg.checkpoint.on_exit);

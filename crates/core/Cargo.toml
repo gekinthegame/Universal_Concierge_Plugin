@@ -52,6 +52,10 @@ zeroize = { workspace = true }
 # model on the node, never a generative LLM). Off by default so the base build
 # stays light and ONNX-free; enable with `--features semantic-embed`.
 fastembed = { version = "4", optional = true }
+# Voice v1 (docs/voice-v1-kokoro-plan.md): in-process Kokoro synthesis over the
+# same ONNX Runtime the embedder uses. Pinned to the exact rc fastembed 4.9.1
+# locks so one ort/ort-sys builds into the graph, never two.
+ort = { version = "=2.0.0-rc.9", optional = true }
 # Autoupdater rules channel (AUTOUPDATER_PLAN.md §5): the YARA-X engine that compiles
 # and validates incoming rule bundles. Pure-Rust (no native libyara) — the engine
 # rides into the next app release via `cargo update`; we never hand-touch it.
@@ -70,6 +74,9 @@ pinata = []
 # over the in-memory index + the persisted embed-cache covers personal-node scale.
 # (A LanceDB ANN backend would be the future feature for million-vector libraries.)
 semantic-embed = ["dep:fastembed"]
+# In-process Kokoro TTS (Voice v1 Phase A). Off by default so the base build
+# stays ONNX-free; cli + kernel enable it the way they enable semantic-embed.
+voice = ["dep:ort"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
