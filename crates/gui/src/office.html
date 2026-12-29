@@ -404,11 +404,30 @@
     for (var i = 0; i < SEATS.length; i++) if (!taken[i]) return i;
     return order.length % SEATS.length;
   }
+  // The themed corner cubicles belong to the built-in cast, but a room staffed by
+  // other labels (coder, designer, gemma…) would leave every cubicle dark and its
+  // whole crew standing in the hallway as purple guests. So an unknown label adopts
+  // the first vacant cubicle — seat, ring hue and sprite colour together, so the
+  // figure is the colour of the workstation it sits at — in message order; the
+  // hallway stays the overflow once all seven cubicles are taken.
+  var CUBICLE_SEATS = [0, 1, 2, 3, 4, 6, 7];
+  var SEAT_HOST = {};
+  Object.keys(FIXED).forEach(function (name) { SEAT_HOST[FIXED[name]] = name; });
+  function adoptCubicle() {
+    var taken = {}; order.forEach(function (name) { taken[agents[name].seat] = 1; });
+    for (var i = 0; i < CUBICLE_SEATS.length; i++) if (!taken[CUBICLE_SEATS[i]]) return CUBICLE_SEATS[i];
+    return null;
+  }
   function agentFor(label) {
     if (agents[label]) return agents[label];
-    var seat = FIXED[label] != null ? FIXED[label] : freeSeat();
+    var seat = FIXED[label] != null ? FIXED[label] : adoptCubicle();
+    var adopted = FIXED[label] == null && seat != null;
+    if (seat == null) seat = freeSeat();
     var sheet = CAST[label] != null ? CAST[label] : GUEST_SHEET;
-    agents[label] = { label: label, seat: seat, sheet: sheet, hue: RING[label] != null ? RING[label] : hue(label), facing: "down", until: 0, spoke: 0 };
+    agents[label] = { label: label, seat: seat, sheet: sheet,
+      hue: adopted ? RING[SEAT_HOST[seat]] : RING[label] != null ? RING[label] : hue(label),
+      tint: adopted ? RING[SEAT_HOST[seat]] : null,
+      facing: "down", until: 0, spoke: 0 };
     order.push(label);
     return agents[label];
   }
@@ -616,6 +635,39 @@
     } catch (err) { /* Keep the original sprite if pixel access is unavailable. */ }
     return goldSheet;
   }
+  // A guest at an adopted cubicle: the purple sprite repainted to the cubicle's own
+  // hue, cached per hue. Same purple mask as the pink repaint; the shading survives
+  // because each pixel keeps its lightness and only the hue moves.
+  var tintedSheets = {};
+  function tintedSheet(source, hueDeg) {
+    if (tintedSheets[hueDeg]) return tintedSheets[hueDeg];
+    var sheet = document.createElement("canvas");
+    sheet.width = source.naturalWidth; sheet.height = source.naturalHeight;
+    tintedSheets[hueDeg] = source;
+    try {
+      var pen = sheet.getContext("2d");
+      pen.drawImage(source, 0, 0);
+      var pixels = pen.getImageData(0, 0, sheet.width, sheet.height), data = pixels.data;
+      for (var i = 0; i < data.length; i += 4) {
+        var r = data[i], g = data[i + 1], b = data[i + 2];
+        if (data[i + 3] && b > r && r > g && b - g > 18) {
+          var painted = hslToRgb(hueDeg / 360, 0.62, (Math.max(r, g, b) + Math.min(r, g, b)) / 510);
+          data[i] = painted[0]; data[i + 1] = painted[1]; data[i + 2] = painted[2];
+        }
+      }
+      pen.putImageData(pixels, 0, 0);
+      tintedSheets[hueDeg] = sheet;
+    } catch (err) { /* Keep the original sprite if pixel access is unavailable. */ }
+    return tintedSheets[hueDeg];
+  }
+  function hslToRgb(h, s, l) {
+    var f = function (n) {
+      var k = (n + h * 12) % 12;
+      var a = s * Math.min(l, 1 - l);
+      return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+    };
+    return [f(0), f(8), f(4)];
+  }
   function drawCharacter(agent, now) {
     var seat = SEATS[agent.seat], feet = toScreen(seat[0] + 0.5, seat[1] + 0.5), image = images[agent.sheet];
     var speaking = agent.until > now, row = ROW[speaking ? "work" : agent.facing];
@@ -625,6 +677,7 @@
       ctx.imageSmoothingEnabled = false;                    // characters are pixel art at whole cells
       if (agent.label === "chatgpt-desktop" && agent.sheet === GUEST_SHEET) image = desktopPinkSheet(image);
       else if (agent.label === "ace" && agent.sheet === GUEST_SHEET) image = aceGoldSheet(image);
+      else if (agent.tint != null && agent.sheet === GUEST_SHEET) image = tintedSheet(image, agent.tint);
       ctx.drawImage(image, frame * CELL_W, row * CELL_H, CELL_W, CELL_H, feet[0] - w / 2, feet[1] - h + 6 * view.s, w, h);
       ctx.imageSmoothingEnabled = true;
     }
