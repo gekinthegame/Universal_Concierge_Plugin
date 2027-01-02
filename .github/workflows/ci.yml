@@ -25,7 +25,7 @@ jobs:
           test -z "$(git ls-files '3mail-main/**' 'Planet-main/**')"
           test -z "$(git ls-files | grep -E '(^|/)\.env($|\.)' || true)"
           test "$(du -sk crates/mcp/src/engines | cut -f1)" -le 25600
-          test "$(du -sk crates/gui/src/engines | cut -f1)" -le 25600
+          test ! -e crates/gui/src/engines  # single-sourced into crates/mcp/src/engines — a reappearing copy is a regression
           cargo metadata --locked --no-deps --format-version 1 >/dev/null
       - name: Install OpenBLAS for the Linux vector index
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
