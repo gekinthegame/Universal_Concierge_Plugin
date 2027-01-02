@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use concierge_adapter_hermes::ingest as ingest_hermes;
@@ -2323,6 +2323,93 @@ fn connect_antigravity_mcp(self_path: &str) -> String {
     }
 }
 
+/// Codex CLI reads MCP servers from `~/.codex/config.toml` — TOML, not the JSON
+/// `mcpServers` shape the other harnesses share — so it gets its own writer. The
+/// entry pins `CONCIERGE_WORKDIR` to this install's working dir: Codex sessions
+/// launch from arbitrary directories, and without the pin the spawned server
+/// would resolve a store from the session's cwd instead of this install's.
+fn connect_codex_mcp(self_path: &str, workdir: &Path) -> String {
+    let Some(home) = home_dir() else {
+        return "Codex: home directory not found; skipped auto-connect.".to_string();
+    };
+    let dir = home.join(".codex");
+    if !dir.exists() {
+        return "Codex: not detected (no ~/.codex); skipped.".to_string();
+    }
+    let path = dir.join("config.toml");
+    match update_codex_config_file(&path, self_path, workdir) {
+        Ok(true) => format!(
+            "Codex: registered the Concierge MCP server at {}",
+            path.display()
+        ),
+        Ok(false) => "Codex: the Concierge MCP server is already connected.".to_string(),
+        Err(e) => format!("Codex: failed to configure MCP server: {e}"),
+    }
+}
+
+/// Add or refresh the `[mcp_servers.concierge]` entry in a Codex `config.toml`,
+/// preserving every other key in the file (same merge-don't-clobber contract as
+/// [`update_mcp_config_file`]). Returns `Ok(false)` when the entry already runs
+/// this binary with `mcp serve --write`.
+fn update_codex_config_file(
+    path: &Path,
+    self_path: &str,
+    workdir: &Path,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut doc: toml::Table = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|e| {
+            format!(
+                "{} is not valid TOML, refusing to overwrite it: {e}",
+                path.display()
+            )
+        })?,
+        Err(_) => toml::Table::new(),
+    };
+    let servers = doc
+        .entry("mcp_servers".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let toml::Value::Table(servers) = servers else {
+        return Err("`mcp_servers` in the Codex config is not a table".into());
+    };
+    if let Some(toml::Value::Table(existing)) = servers.get("concierge") {
+        let command_matches = existing.get("command").and_then(|v| v.as_str()) == Some(self_path);
+        let args_match = existing
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|args| {
+                let words: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
+                words == ["mcp", "serve", "--write"]
+            })
+            .unwrap_or(false);
+        if command_matches && args_match {
+            return Ok(false);
+        }
+    }
+    let mut env = toml::Table::new();
+    env.insert(
+        "CONCIERGE_WORKDIR".to_string(),
+        toml::Value::String(workdir.to_string_lossy().into_owned()),
+    );
+    let mut entry = toml::Table::new();
+    entry.insert(
+        "command".to_string(),
+        toml::Value::String(self_path.to_string()),
+    );
+    entry.insert(
+        "args".to_string(),
+        toml::Value::Array(
+            ["mcp", "serve", "--write"]
+                .into_iter()
+                .map(|w| toml::Value::String(w.to_string()))
+                .collect(),
+        ),
+    );
+    entry.insert("env".to_string(), toml::Value::Table(env));
+    servers.insert("concierge".to_string(), toml::Value::Table(entry));
+    std::fs::write(path, toml::to_string_pretty(&doc)?)?;
+    Ok(true)
+}
+
 /// Connect to all configured editor/agent hosts once per install (sentinel-gated), on GUI launch.
 /// Idempotent + non-fatal.
 fn maybe_connect_all(mem: &MemCli) {
@@ -2341,6 +2428,7 @@ fn maybe_connect_all(mem: &MemCli) {
     println!("{}", connect_cline_mcp(&self_path));
     println!("{}", connect_claude_desktop_mcp(&self_path));
     println!("{}", connect_antigravity_mcp(&self_path));
+    println!("{}", connect_codex_mcp(&self_path, mem.working_dir()));
 
     if let Some(path) = &sentinel {
         if let Some(parent) = path.parent() {
