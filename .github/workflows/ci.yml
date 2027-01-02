@@ -46,3 +46,13 @@ jobs:
           node --check crates/gui/src/studio.js
           node --check crates/gui/src/office_tab.js
       - run: git diff --check
+
+  # The release is the only other place Windows is compiled, and by then it is published.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      - run: cargo check --locked -p concierge-plugin -p concierge-kernel -p concierge-resident
