@@ -33,6 +33,7 @@ use rand_core::{OsRng, RngCore};
 
 mod canvas;
 mod chat_node;
+mod clock_keeper;
 mod gate;
 mod geoip;
 mod mutations;

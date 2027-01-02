@@ -1,0 +1,37 @@
+{
+  "schema": "clock-rules/1",
+  "project": "my-course",
+  "words": "the owner's own words for counting it this way",
+  "repo": "~/projects/my-course",
+  "source": "my-course: main, and docs/PLAN.md",
+  "accepted_ref": "origin/main",
+  "lesson_refs": ["next-grades"],
+  "format": 2,
+  "steps": {
+    "3": {
+      "name": "New lesson format built",
+      "count": "branches",
+      "prefix": "format2-",
+      "ignore": ["format2-content-*"]
+    },
+    "4": {
+      "name": "Grade 2 math in the new format",
+      "count": "lessons",
+      "format": 2,
+      "grade": "grade-2",
+      "subject": "math"
+    },
+    "5": {
+      "name": "Every lesson in the new format",
+      "count": "lessons",
+      "format": 2,
+      "expected": { "grade-3": 180 }
+    }
+  },
+  "plan": {
+    "file": "docs/PLAN.md",
+    "refs": ["origin/main"],
+    "heading": "Phases and gates",
+    "counted": ["1", "2"]
+  }
+}

@@ -1,9 +1,10 @@
 //! The Homestead Office's project progress (HOMESTEAD_OFFICE_PLAN.md, slice 8).
 //!
-//! The clock keeper (an agent) measures each project against its plan and binds
+//! The clock keeper (`concierge_core::clock`) counts each project against its plan and binds
 //! the result to the Concierge name `clock/progress`. This reads that one name and
-//! hands the page a small, checked summary of it: nothing here writes, and no other
-//! name is read.
+//! hands the page a small, checked summary of it. It also reads `clock/health`, only to
+//! say when the keeper could not count, so an old bar never passes for a fresh one.
+//! Nothing here writes, and no other name is read.
 //!
 //! What the keeper wrote is a claim by an agent, not a verified fact. It is treated
 //! as untrusted data: sizes are capped, every text is cut to a short length, only the
@@ -12,8 +13,10 @@
 
 use super::*;
 
-/// The one name this reads.
+/// The names this reads: the count, and whether counting works.
 const PROGRESS_NAME: &str = "clock/progress";
+const HEALTH_NAME: &str = "clock/health";
+const HEALTH_SCHEMA: &str = "clock-health/1";
 /// Supported measurement schemas: legacy whole-percent and fractional unit-bearing.
 const PROGRESS_SCHEMA: &str = "clock-progress/1";
 const PROGRESS_SCHEMA_UNITS: &str = "clock-progress/2";
@@ -34,11 +37,25 @@ pub(super) fn progress_response(mem: &MemCli) -> Response {
 }
 
 fn progress_json(mem: &MemCli) -> serde_json::Value {
-    match measurement(mem) {
-        Ok(Some(measured)) => summary(&measured),
+    match measurement(mem, PROGRESS_NAME) {
+        Ok(Some(measured)) => {
+            let mut shown = summary(&measured);
+            if let (Some(why), Some(shown)) = (failing(mem), shown.as_object_mut()) {
+                shown.insert("failing".to_string(), why.into());
+            }
+            shown
+        }
         Ok(None) => serde_json::json!({ "state": "none", "projects": [] }),
         Err(why) => unreadable(&why),
     }
+}
+
+/// Why the keeper could not count the last time it tried, when it says it could not.
+fn failing(mem: &MemCli) -> Option<String> {
+    let health = measurement(mem, HEALTH_NAME).ok().flatten()?;
+    let says = |field: &str| health.get(field).and_then(|value| value.as_str());
+    (says("schema") == Some(HEALTH_SCHEMA) && says("state") == Some("failing"))
+        .then(|| text(&health, "why"))
 }
 
 fn unreadable(why: &str) -> serde_json::Value {
@@ -46,8 +63,8 @@ fn unreadable(why: &str) -> serde_json::Value {
 }
 
 /// What is bound to the name, as JSON; `None` when nothing is.
-fn measurement(mem: &MemCli) -> Result<Option<serde_json::Value>, String> {
-    let record = match mem.get(&concierge_core::CidOrName::Name(PROGRESS_NAME.to_string())) {
+fn measurement(mem: &MemCli, name: &str) -> Result<Option<serde_json::Value>, String> {
+    let record = match mem.get(&concierge_core::CidOrName::Name(name.to_string())) {
         Ok(record) => record,
         Err(concierge_core::Error::NameUnbound(_)) => return Ok(None),
         Err(_) => return Err("the measurement could not be read from the store".to_string()),
@@ -126,70 +143,8 @@ struct StepUnits {
     source: String,
 }
 
-fn big_from_u64(v: u64) -> Vec<u32> {
-    if v == 0 {
-        return Vec::new();
-    }
-    let lo = v as u32;
-    let hi = (v >> 32) as u32;
-    if hi == 0 {
-        vec![lo]
-    } else {
-        vec![lo, hi]
-    }
-}
-
-fn big_mul_u64(digits: &mut Vec<u32>, factor: u64) {
-    if factor == 0 || digits.is_empty() {
-        digits.clear();
-        return;
-    }
-    let mut carry: u128 = 0;
-    let f = u128::from(factor);
-    for d in digits.iter_mut() {
-        let prod = u128::from(*d) * f + carry;
-        *d = prod as u32;
-        carry = prod >> 32;
-    }
-    while carry > 0 {
-        digits.push(carry as u32);
-        carry >>= 32;
-    }
-}
-
-fn big_add_assign(dst: &mut Vec<u32>, src: &[u32]) {
-    if src.is_empty() {
-        return;
-    }
-    let max_len = dst.len().max(src.len());
-    dst.resize(max_len, 0);
-    let mut carry: u64 = 0;
-    for (i, slot) in dst.iter_mut().enumerate() {
-        let a = u64::from(*slot);
-        let b = u64::from(*src.get(i).unwrap_or(&0));
-        let sum = a + b + carry;
-        *slot = sum as u32;
-        carry = sum >> 32;
-    }
-    if carry > 0 {
-        dst.push(carry as u32);
-    }
-}
-
-fn big_cmp(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
-    a.len().cmp(&b.len()).then_with(|| {
-        for i in (0..a.len()).rev() {
-            match a[i].cmp(&b[i]) {
-                std::cmp::Ordering::Equal => continue,
-                ord => return ord,
-            }
-        }
-        std::cmp::Ordering::Equal
-    })
-}
-
 /// Exact sum of step fractions / step count in tenths (0..=1000), halves rounded up.
-/// Uses arbitrary-precision limbs so up to MAX_STEPS=40 with MAX_UNITS=1_000_000 never overflows.
+/// The clock keeper works out the same number with the same sum.
 fn expected_tenths(steps: &[(String, &'static str, Option<StepUnits>)]) -> Option<u64> {
     if steps.is_empty() {
         return None;
@@ -205,45 +160,7 @@ fn expected_tenths(steps: &[(String, &'static str, Option<StepUnits>)]) -> Optio
             },
         })
         .collect();
-    let mut prod_all = vec![1u32];
-    for &(_, den) in &pairs {
-        big_mul_u64(&mut prod_all, den);
-    }
-    let mut sum_num = Vec::new();
-    for (i, &(num, _)) in pairs.iter().enumerate() {
-        if num == 0 {
-            continue;
-        }
-        let mut term = big_from_u64(num);
-        for (j, &(_, den)) in pairs.iter().enumerate() {
-            if i != j {
-                big_mul_u64(&mut term, den);
-            }
-        }
-        big_add_assign(&mut sum_num, &term);
-    }
-    let total_steps = u64::try_from(steps.len()).ok()?;
-    let mut lhs = sum_num;
-    big_mul_u64(&mut lhs, 2000);
-    let mut half_bias = prod_all.clone();
-    big_mul_u64(&mut half_bias, total_steps);
-    big_add_assign(&mut lhs, &half_bias);
-
-    let mut den = prod_all;
-    big_mul_u64(&mut den, total_steps * 2);
-
-    let (mut lo, mut hi) = (0u64, 1000u64);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let mut cand = den.clone();
-        big_mul_u64(&mut cand, mid);
-        if big_cmp(&cand, &lhs) != std::cmp::Ordering::Greater {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Some(lo)
+    concierge_core::clock::average_tenths(&pairs)
 }
 
 /// One project, counted from its steps; `None` when it cannot be counted or fails verification.
@@ -591,6 +508,26 @@ mod tests {
                 Some(MAX_TEXT + 1),
                 "{field}"
             );
+        }
+    }
+
+    #[test]
+    fn a_keeper_that_cannot_count_is_said_beside_its_last_count() {
+        let (_dir, mem) = store();
+        bind(
+            &mem,
+            &measured(vec![a_project("TEST One", "active", &["done"])]),
+        );
+        assert!(progress_json(&mem).get("failing").is_none());
+        for (state, want) in [("failing", Some("TEST no repository")), ("ok", None)] {
+            let health = serde_json::json!({ "schema": HEALTH_SCHEMA, "state": state, "why": "TEST no repository" });
+            let cid = mem
+                .put_blob(health.to_string().as_bytes(), "application/json")
+                .expect("put");
+            mem.bind(HEALTH_NAME, &cid).expect("bind");
+            let shown = progress_json(&mem);
+            assert_eq!(shown["state"], "ok", "the last count stays");
+            assert_eq!(shown.get("failing").and_then(|why| why.as_str()), want);
         }
     }
 

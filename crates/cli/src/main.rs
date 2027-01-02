@@ -18,6 +18,7 @@ use concierge_core::{
 };
 use serde_json::Value;
 
+mod clock_commands;
 mod coordination_commands;
 mod messaging_commands;
 mod network_commands;
@@ -143,6 +144,9 @@ COMMANDS:
     room serve <room> [--listen A --dial PEER --relay R --trust-all]
                          Join a P2P room (--relay reserves a slot for NAT)  [Phase 5.7]
                          Relay hosting requires --host-relay --external-address A
+    clock <show|check|set|units|note|sync|...>
+                         Project progress: record a step, or count it from the
+                         project's own repository (`clock help` lists them)
     gui [--port N] [--model M] [--no-open]
                          Open the Data Platter privacy controls        [Phase 7/D]
     mcp serve [--write]  Serve memory over MCP (stdio) for a host AI
@@ -2514,6 +2518,7 @@ fn main() -> ExitCode {
         Some("msg") => cmd_msg(&args),
         Some("thread") => cmd_thread(&args),
         Some("coord") => cmd_coord(&args),
+        Some("clock") => clock_commands::cmd_clock(&args),
         Some("room") => cmd_room(&args),
         Some("gui") => cmd_gui(&args),
         Some("mcp") => cmd_mcp(&args),

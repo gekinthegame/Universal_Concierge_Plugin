@@ -93,6 +93,22 @@ fn remove_gui_lock(mem: &MemCli) {
     }
 }
 
+/// Written in the store when a compaction pass ends; its modified time is what counts.
+const COMPACT_STAMP: &str = "last-compact";
+/// How long after launch, and how often after that, to ask whether a pass is due.
+const COMPACT_LOOK: std::time::Duration = std::time::Duration::from_secs(120);
+const COMPACT_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Is a pass due at `now`? Yes when none is known, when the last one is a day old, and
+/// when its time lies in the future (a clock that was set back must not stop it).
+fn compact_is_due(stamp: &std::path::Path, now: std::time::SystemTime) -> bool {
+    std::fs::metadata(stamp)
+        .and_then(|about| about.modified())
+        .ok()
+        .and_then(|last| now.duration_since(last).ok())
+        .is_none_or(|age| age >= COMPACT_EVERY)
+}
+
 pub fn serve(mem: MemCli, addr: &str) -> CoreResult<()> {
     serve_with_options(mem, addr, GuiOptions::default())
 }
@@ -199,21 +215,35 @@ pub fn serve_with_options(mem: MemCli, addr: &str, options: GuiOptions) -> CoreR
     // The search index is kernel-owned in Phase 5. The GUI does not build or cache
     // its own retrieval index.
 
-    // Maintenance: silently compact the store (GC superseded blocks) once a day — a
-    // first pass two minutes after launch (so startup isn't slowed), then every 24h.
+    // Maintenance: silently compact the store (GC superseded blocks) once a day.
     // Safe by construction (only blocks no live name/checkpoint/Decision can reach),
     // and invisible to the user — no button, no notice.
+    //
+    // No name can be written while a pass runs, so nothing can be posted to a room
+    // either. A pass that finished within the last day is therefore not done again just
+    // because the window was opened again: when the last one finished is kept in the store.
     {
         let compact_mem = mem.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(120));
+            std::thread::sleep(COMPACT_LOOK);
+            let Ok(store) = compact_mem.store_dir() else {
+                continue;
+            };
+            let stamp = store.join(COMPACT_STAMP);
+            if !compact_is_due(&stamp, std::time::SystemTime::now()) {
+                continue;
+            }
             let _ = compact_mem.gc(&concierge_core::GcPolicy {
                 keep_checkpoints: None,
                 sweep_fresh: false,
             });
-            std::thread::sleep(std::time::Duration::from_secs(24 * 60 * 60 - 120));
+            // Also after a pass that failed: the next try is a day away, as before.
+            let _ = std::fs::write(&stamp, b"when the store was last compacted\n");
         });
     }
+
+    // Project progress follows the projects themselves, when the owner has given rules for it.
+    clock_keeper::spawn(mem.clone());
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
@@ -1203,6 +1233,27 @@ fn reason_phrase(status: u16) -> &'static str {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn the_store_is_compacted_once_a_day_however_often_the_window_opens() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stamp = dir.path().join(COMPACT_STAMP);
+        let now = std::time::SystemTime::now();
+        assert!(compact_is_due(&stamp, now), "none is known");
+        std::fs::write(&stamp, b"x").expect("stamp");
+        let last = std::fs::metadata(&stamp)
+            .expect("stamp")
+            .modified()
+            .expect("time");
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(!compact_is_due(&stamp, last + hour));
+        assert!(!compact_is_due(&stamp, last + 23 * hour));
+        assert!(compact_is_due(&stamp, last + 24 * hour));
+        assert!(
+            compact_is_due(&stamp, last - hour),
+            "the clock was set back"
+        );
+    }
 
     #[test]
     fn shutdown_preserves_other_gui_registration() {

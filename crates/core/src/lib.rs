@@ -21,6 +21,7 @@ pub mod brain;
 pub mod browser;
 pub mod capability;
 pub mod car;
+pub mod clock;
 pub mod compiler;
 pub mod config;
 pub mod connectors;
