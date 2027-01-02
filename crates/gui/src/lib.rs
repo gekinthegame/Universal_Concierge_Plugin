@@ -108,8 +108,9 @@ const DESK_HTML: &str = include_str!("desk.html");
 // Vendored engine assets, served locally so "zero-install" holds. Lands bundle their own
 // engine copy; these stay available for any land HTML that links them directly. (Babylon
 // reuses the copy already embedded for the Studio Game/3D scaffold.)
-const PHASER_JS: &[u8] = include_bytes!("engines/phaser.min.js");
-const CHARACTER_CONTROLLER_JS: &[u8] = include_bytes!("engines/CharacterController.js");
+const PHASER_JS: &[u8] = include_bytes!("../../mcp/src/engines/phaser.min.js");
+const CHARACTER_CONTROLLER_JS: &[u8] =
+    include_bytes!("../../mcp/src/engines/CharacterController.js");
 const WORLDMAP_JSON: &str = include_str!("worldmap.json");
 const BRAIN_PNG: &[u8] = include_bytes!("brain.png");
 const LOGO_PNG: &[u8] = include_bytes!("logo.png");

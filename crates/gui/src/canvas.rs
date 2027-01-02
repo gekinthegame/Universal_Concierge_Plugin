@@ -1212,9 +1212,9 @@ pub(super) fn mutation_canvas_new(mem: &MemCli, body: &str) -> Response {
         "movie" => {
             // Self-contained animation skill: GSAP + Lottie are bundled into the project
             // (no CDN, no installs — works offline + on IPFS). The AI builds the motion in
-            // animation.js; it plays in the preview and records to video in the browser
-            // (MediaRecorder — no ffmpeg). For 3D the README points to scaffold_engine('three')
-            // (in-browser, cinematic, seekable); Blender stays the optional heavy-offline path.
+            // animation.js; it plays in the preview and renders to video automatically on
+            // Save/Publish (WebCodecs frame-by-frame, MediaRecorder fallback — no ffmpeg).
+            // For 3D the README points to scaffold_engine('three'); Blender stays optional.
             let _ = write_canvas_file(&canvas, &dir, std::path::Path::new("gsap.min.js"), GSAP_JS);
             let _ = write_canvas_file(
                 &canvas,
@@ -2896,21 +2896,20 @@ p{color:var(--muted);font-size:18px}
 .cta{display:inline-block;margin-top:22px;padding:12px 24px;border-radius:10px;background:var(--grad);color:#0a0b1a;font-weight:700;text-decoration:none}
 "#;
 
-// GSAP + Lottie, vendored into the GUI binary so a Movie/Animation project ships them
-// inline — no CDN, no npm, works offline and on IPFS. (Same recipe as the bundled
-// Three.js/Phaser engines.) GSAP © GreenSock (no-charge license); Lottie © Airbnb, MIT.
-const GSAP_JS: &[u8] = include_bytes!("engines/gsap.min.js");
-const LOTTIE_JS: &[u8] = include_bytes!("engines/lottie.min.js");
+// GSAP + Lottie, vendored so a Movie/Animation project ships them inline — no CDN, no npm,
+// works offline and on IPFS. Single-sourced from the MCP crate's engines directory (one copy
+// per engine in the workspace). GSAP © GreenSock (no-charge license); Lottie © Airbnb, MIT.
+const GSAP_JS: &[u8] = include_bytes!("../../mcp/src/engines/gsap.min.js");
+const LOTTIE_JS: &[u8] = include_bytes!("../../mcp/src/engines/lottie.min.js");
 // webm-muxer (© Vanilla, MIT) — turns WebCodecs frames into a real .webm container in the
 // browser, so movies render frame-by-frame (any length) with no ffmpeg.
-const WEBM_MUXER_JS: &[u8] = include_bytes!("engines/webm-muxer.js");
+const WEBM_MUXER_JS: &[u8] = include_bytes!("../../mcp/src/engines/webm-muxer.js");
 // Babylon.js (Apache-2.0) — the medium ENGINE for a "Game / 3D" project: scene graph + PBR + a
-// seekable timeline, so one scene is a 3D scene, a game, OR a movie. Vendored into the GUI binary
-// too (a second copy, ~8.5 MB) so a New project ships it inline — no CDN, offline, on IPFS.
-pub(crate) const BABYLON_JS: &[u8] = include_bytes!("engines/babylon.js");
-// Phaser (MIT, © Phaser Studio) — the 2D ENGINE for a blank "2D land". Vendored into the GUI
-// binary so a new land ships it inline — no CDN, offline, on IPFS.
-const PHASER_JS: &[u8] = include_bytes!("engines/phaser.min.js");
+// seekable timeline, so one scene is a 3D scene, a game, OR a movie. Same single vendored copy
+// as the MCP scaffolds (~8.5 MB once in the workspace) — no CDN, offline, on IPFS.
+pub(crate) const BABYLON_JS: &[u8] = include_bytes!("../../mcp/src/engines/babylon.js");
+// Phaser (MIT, © Phaser Studio) — the 2D ENGINE for a blank "2D land". Single vendored copy.
+const PHASER_JS: &[u8] = include_bytes!("../../mcp/src/engines/phaser.min.js");
 // The three default droid residents — `sprite2d` placeholder sheets (256x320 RGBA, 4x4 grid of
 // 64x80 frames: idle/walk/work/active). Vendored so every new 2D land ships them inline. Swap these
 // files for final art (same names/grid) and rebuild. See ASSET_SPRITE_SHEET_SPEC.md.
@@ -3190,7 +3189,8 @@ const TILE_FURNITURE_80: &[u8] = include_bytes!("tiles/furniture_80.png");
 const DEFAULT_PLACEMENTS: &str =
     "{\n  \"librarian\": { \"gx\": 11, \"gy\": 10 },\n  \"builder\": { \"gx\": 13, \"gy\": 10 },\n  \"auditor\": { \"gx\": 15, \"gy\": 10 }\n}\n";
 // Drop-in 3rd/1st-person character controller (Apache-2.0) — walk/run/jump, no physics engine.
-const CHARACTER_CONTROLLER_JS: &[u8] = include_bytes!("engines/CharacterController.js");
+const CHARACTER_CONTROLLER_JS: &[u8] =
+    include_bytes!("../../mcp/src/engines/CharacterController.js");
 
 /// A Movie/Animation project draws to a `<canvas>` from a **seekable** timeline. The
 /// Concierge renders it **frame-by-frame, offline** (any length) to a real video on
@@ -3344,100 +3344,9 @@ tl.repeat(-1).yoyo(true).play(0);
 requestAnimationFrame(loop);
 "#;
 
-const MOVIE_CAPTURE_JS: &str = r#"// Concierge deterministic STREAMING renderer. On Save/Publish the Studio asks this frame
-// to render the FULL animation (window.__duration seconds) to a real video, frame-by-frame,
-// offline. WebCodecs + the bundled WebM muxer in streaming mode emit encoded chunks as
-// they're produced; each is streamed to disk (bounded memory, no whole-file buffer) — so a
-// 30-minute movie has no time or size limit. No ffmpeg, no Record button. Falls back to a
-// short real-time capture if WebCodecs is unavailable.
-(function () {
-  function send(extra, transfer) { try { parent.postMessage(Object.assign({ concierge: 'capture' }, extra), '*', transfer || []); } catch (e) {} }
-  var ackResolve = null;
-  window.addEventListener('message', function (e) {
-    if (e.data && e.data.concierge === 'chunk-ack' && ackResolve) { var r = ackResolve; ackResolve = null; r(); }
-  });
-  function pushChunk(buf, position) {
-    var ack = new Promise(function (r) { ackResolve = r; });
-    send({ phase: 'chunk', position: position, buf: buf }, [buf]);
-    return ack;   // backpressure: wait until the Studio has written this chunk to disk
-  }
-
-  async function renderStreaming(canvas, durationSec, fps) {
-    if (typeof VideoEncoder === 'undefined' || !window.WebMMuxer) return false;
-    var w = canvas.width, h = canvas.height;
-    // Blit each frame onto a 2D scratch canvas before encoding. A WebGL/Three.js canvas
-    // (without preserveDrawingBuffer) is cleared after compositing, so new VideoFrame(canvas)
-    // captures BLANK 3D. Drawing the source onto a 2D canvas synchronously — right after
-    // __seek renders, before the browser clears the buffer — captures it correctly for BOTH
-    // WebGL and 2D (the 2D-source case is just a cheap copy).
-    var scratch = document.createElement('canvas');
-    scratch.width = w; scratch.height = h;
-    var sctx = scratch.getContext('2d');
-    var queue = [];
-    var muxer = new WebMMuxer.Muxer({
-      target: new WebMMuxer.StreamTarget({
-        chunked: true,
-        chunkSize: 4 * 1024 * 1024,
-        onData: function (data, position) { queue.push({ buf: data.slice().buffer, position: position }); }
-      }),
-      video: { codec: 'V_VP9', width: w, height: h, frameRate: fps },
-      streaming: true
-    });
-    var encoder = new VideoEncoder({ output: function (c, m) { muxer.addVideoChunk(c, m); }, error: function (err) { console.error(err); } });
-    encoder.configure({ codec: 'vp09.00.10.08', width: w, height: h, framerate: fps, bitrate: 8000000 });
-    async function drain() { while (queue.length) { var c = queue.shift(); await pushChunk(c.buf, c.position); } }
-
-    if (typeof window.__beginRender === 'function') window.__beginRender();
-    var total = Math.max(1, Math.round(durationSec * fps));
-    for (var f = 0; f < total; f++) {
-      var t = f / fps;
-      if (typeof window.__seek === 'function') window.__seek(t);
-      sctx.drawImage(canvas, 0, 0, w, h);
-      var vf = new VideoFrame(scratch, { timestamp: Math.round(t * 1e6), duration: Math.round(1e6 / fps) });
-      encoder.encode(vf, { keyFrame: f % (fps * 2) === 0 });
-      vf.close();
-      if (encoder.encodeQueueSize > 8) await new Promise(function (r) { setTimeout(r, 0); });
-      if (queue.length) await drain();
-      if (f % fps === 0) send({ phase: 'render', frame: f, total: total });
-    }
-    await encoder.flush();
-    muxer.finalize();
-    await drain();
-    if (typeof window.__endRender === 'function') window.__endRender();
-    return true;
-  }
-
-  async function renderRealtime(canvas, durationSec) {
-    if (!canvas.captureStream || typeof MediaRecorder === 'undefined') return false;
-    var chunks = [];
-    var rec = new MediaRecorder(canvas.captureStream(30), { mimeType: 'video/webm' });
-    rec.ondataavailable = function (ev) { if (ev.data && ev.data.size) chunks.push(ev.data); };
-    var stopped = new Promise(function (r) { rec.onstop = r; });
-    rec.start();
-    await new Promise(function (r) { setTimeout(r, Math.min(durationSec, 120) * 1000); });
-    rec.stop();
-    await stopped;
-    var buf = await new Blob(chunks, { type: 'video/webm' }).arrayBuffer();
-    await pushChunk(buf, 0);
-    return true;
-  }
-
-  window.addEventListener('message', async function (e) {
-    var msg = e.data || {};
-    if (msg.concierge !== 'record') return;
-    // Prefer an explicit author hint, then the scaffold's #stage, then any canvas — so a
-    // Three.js scene that renders into #stage is captured, not an empty 2D canvas.
-    var canvas = window.__canvas || document.querySelector('#stage') || document.querySelector('canvas');
-    if (!canvas) { send({ phase: 'done', ok: false }); return; }
-    var fps = window.__fps || 30;
-    var dur = Math.max(0.2, window.__duration || (msg.ms ? msg.ms / 1000 : 4));
-    var ok = false;
-    try { ok = await renderStreaming(canvas, dur, fps); } catch (err) { console.error(err); }
-    if (!ok) { try { ok = await renderRealtime(canvas, dur); } catch (e2) {} }
-    send({ phase: 'done', ok: ok });
-  });
-})();
-"#;
+// The deterministic streaming renderer — single-sourced from the MCP crate's vendored
+// engines (one copy in the workspace: crates/mcp/src/engines/capture.js).
+const MOVIE_CAPTURE_JS: &str = include_str!("../../mcp/src/engines/capture.js");
 
 const STARTER_APP_CSS: &str = r#":root{--bg:#0a0b1a;--ink:#e0e6ff;--muted:#8a90b8;--grad:linear-gradient(120deg,#f085fa,#d122e3 40%,#00e5ff)}
 *{box-sizing:border-box}

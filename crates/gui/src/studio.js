@@ -1026,7 +1026,7 @@ async function newProject(kind, renderer) {
   await cvOpenFolder(res.path);          // open the fresh project in the canvas
   if (kind === "movie") {
     // Self-contained animation skill: GSAP + Lottie bundled into the project — no installs.
-    notice("🎬 New movie/animation “" + res.name + "” — built in the browser with GSAP + Lottie (bundled, no installs). Edit animation.js, watch it play, then ⏺ Record to save a video. (For 3D, use a Game / 3D project — Babylon, also seekable to video.)");
+    notice("🎬 New movie/animation “" + res.name + "” — built in the browser with GSAP + Lottie (bundled, no installs). Edit animation.js and watch it play — the full video renders automatically on Save/Publish. (For 3D, use a Game / 3D project — Babylon, also seekable to video.)");
     logSystem("studio · new movie/animation · " + res.name + " · GSAP + Lottie skill", "ok");
     return;
   }
