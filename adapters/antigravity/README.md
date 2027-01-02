@@ -18,12 +18,13 @@ Antigravity records each session's steps to `~/.gemini/antigravity-ide/brain/<se
 | End of file | `session_ended` |
 
 ## Use
-```sh
-python3 translate.py ~/.gemini/antigravity-ide/brain/*/.system_generated/logs/transcript.jsonl | concierge-plugin ingest -
-```
-Content-addressed ingest de-dupes by CID, so re-runs are safe.
+The app captures these by itself once the harness is attached in the Brain tab. To import
+files by hand, such as old ones or ones from another computer:
 
-## Test
 ```sh
-python3 test_translate.py     # 5 self-contained unit tests
+concierge-plugin import antigravity ~/.gemini/antigravity-ide/brain/*/.system_generated/logs/transcript.jsonl
 ```
+Records are named by their content, so importing the same file again adds nothing.
+
+## Code and tests
+In Rust, in `crates/adapter-antigravity`: `cargo test -p concierge-adapter-antigravity`.

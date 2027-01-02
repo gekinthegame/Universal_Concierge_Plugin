@@ -18,6 +18,12 @@ concierge-adapter-jsonl = { path = "../adapter-jsonl" }
 concierge-adapter-hermes = { path = "../adapter-hermes" }
 concierge-adapter-claude-code = { path = "../adapter-claude-code" }
 concierge-adapter-claude-app = { path = "../adapter-claude-app" }
+concierge-adapter-aider = { path = "../adapter-aider" }
+concierge-adapter-antigravity = { path = "../adapter-antigravity" }
+concierge-adapter-codex = { path = "../adapter-codex" }
+concierge-adapter-continue = { path = "../adapter-continue" }
+concierge-adapter-cursor = { path = "../adapter-cursor" }
+concierge-adapter-gemini = { path = "../adapter-gemini" }
 concierge-gui = { path = "../gui" }
 concierge-net = { path = "../net" }
 concierge-mcp = { path = "../mcp" }

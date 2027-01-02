@@ -22,14 +22,12 @@ Multimodal messages contribute only their text parts.
 
 ## Use
 ```sh
-python3 translate.py /path/to/conversations.json | concierge-plugin ingest -
+concierge-plugin import chatgpt /path/to/conversations.json
 ```
-Content-addressed ingest de-dupes by CID, so re-importing is safe.
+Records are named by their content, so importing the same file again adds nothing.
 
-## Test
-```sh
-python3 test_translate.py     # 5 self-contained unit tests
-```
+## Code and tests
+In Rust, in `crates/adapter-jsonl/src/chats.rs`: `cargo test -p concierge-adapter-jsonl chats`.
 
 ## Grounding note
 Built from the well-known, stable `conversations.json` export schema (mapping of

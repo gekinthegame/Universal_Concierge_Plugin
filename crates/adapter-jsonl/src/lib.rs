@@ -35,6 +35,8 @@
 //! CID. (Cross-session parent chaining is a later refinement that would trade
 //! this determinism.)
 
+pub mod chats;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::BufRead;

@@ -22,18 +22,16 @@ and ignores the parallel `event_msg` UI mirrors so nothing is double-counted.
 | `event_msg/patch_apply_end` | `file_written {path}` per change + an `apply_patch` `tool_call_finished` |
 
 ## Use
-```sh
-# Translate one or more sessions and ingest them:
-python3 translate.py ~/.codex/sessions/2026/06/05/rollout-*.jsonl | concierge-plugin ingest -
+The app captures these by itself once the harness is attached in the Brain tab. To import
+files by hand, such as old ones or ones from another computer:
 
-# Backfill everything:
-python3 translate.py $(ls ~/.codex/sessions/*/*/*/rollout-*.jsonl) | concierge-plugin ingest -
-```
-Ingest is content-addressed, so re-running de-dupes by CID — safe to run on a tail.
-
-## Test
 ```sh
-python3 test_translate.py      # 9 self-contained unit tests, no pytest needed
+concierge-plugin import codex ~/.codex/sessions/*/*/*/rollout-*.jsonl
 ```
+Records are named by their content, so importing the same file again adds nothing.
+
+## Code and tests
+In Rust, in `crates/adapter-codex`: `cargo test -p concierge-adapter-codex`.
+
 Verified against a real 6,195-line session (→ 4,074 clean envelopes) and end-to-end
 through `concierge-plugin ingest`.

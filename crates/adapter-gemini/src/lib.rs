@@ -6,7 +6,7 @@
 //! reuses the JSONL ingest path ([`ingest_envelopes`]) for the IPLD writes.
 //! Observe-only (Tier 4): reads Gemini's own files, never proxies, never touches keys.
 //!
-//! Mapping (ported from `adapters/gemini/translate.py`):
+//! Mapping (also in `adapters/gemini/README.md`):
 //! - header `{sessionId, startTime, …}` → `SessionStarted`
 //! - `type:"user"`, `content:[{text}]` → `UserPrompt`
 //! - `type:"gemini"`, `content`, `thoughts`, `toolCalls` → `ToolCallStarted` +

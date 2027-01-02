@@ -17,13 +17,15 @@ Gemini CLI records sessions to `~/.gemini/tmp/<project>/chats/session-*.jsonl`
 | `{"$set":…}` stream deltas, `type:"info"` | ignored |
 
 ## Use
-```sh
-python3 translate.py ~/.gemini/tmp/*/chats/session-*.jsonl | concierge-plugin ingest -
-```
-Content-addressed ingest de-dupes by CID, so re-runs are safe.
+The app captures these by itself once the harness is attached in the Brain tab. To import
+files by hand, such as old ones or ones from another computer:
 
-## Test
 ```sh
-python3 test_translate.py     # 7 self-contained unit tests
+concierge-plugin import gemini ~/.gemini/tmp/*/chats/session-*.jsonl
 ```
+Records are named by their content, so importing the same file again adds nothing.
+
+## Code and tests
+In Rust, in `crates/adapter-gemini`: `cargo test -p concierge-adapter-gemini`.
+
 Verified against a real session file (0 invalid envelopes).

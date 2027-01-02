@@ -5,12 +5,13 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use concierge_adapter_hermes::ingest as ingest_hermes;
 use concierge_adapter_jsonl::{
-    ingest, ingest_envelopes, Importer, IngestReport, JsonlImporter, MarkdownImporter,
+    chats::ChatImporter, ingest, ingest_envelopes, Importer, IngestReport, JsonlImporter,
+    MarkdownImporter,
 };
 use concierge_core::{
     cid_from_link, Cid, CidOrName, Config, CoreBinding, Depth, EgressOperation, Librarian, MemCli,
@@ -57,6 +58,9 @@ COMMANDS:
     ingest <file|->      Ingest host-neutral events into IPLD memory (- = stdin)  [Phase 2]
     checkpoint --name N  Write a checkpoint over the current root      [Phase 2]
     import <source> <path> Backfill an existing store (use --dry-run)  [Phase 2.5]
+                         sources: jsonl, markdown, chatgpt, autogpt, openhands, cowork;
+                         harness history files: aider, antigravity, claude-app, codex,
+                         continue, cursor, gemini (one or more files)
     recall <name>        Resolve a name and show its record            [Phase 1/2]
     retrieve <query…> [--budget N] [--depth brief|summary|full] [--hops N] [--kind a,b] [--standalone] [--external]
                          Librarian: semantic + graph-gravity + recency retrieval;
@@ -1541,24 +1545,103 @@ fn cmd_checkpoint(name: Option<&str>) -> ExitCode {
 }
 
 fn cmd_import(args: &[String]) -> ExitCode {
-    let Some(source) = args.get(1).map(String::as_str) else {
-        eprintln!("usage: concierge-plugin import <source> <path> [--dry-run]");
-        return ExitCode::from(2);
-    };
-    let Some(path) = args.get(2).map(String::as_str) else {
-        eprintln!("usage: concierge-plugin import <source> <path> [--dry-run]");
-        return ExitCode::from(2);
-    };
     let dry_run = args.iter().any(|arg| arg == "--dry-run");
-
-    match source {
+    let given: Vec<&str> = args
+        .iter()
+        .skip(1)
+        .map(String::as_str)
+        .filter(|arg| *arg != "--dry-run")
+        .collect();
+    let [source, paths @ ..] = given.as_slice() else {
+        return import_usage();
+    };
+    if let Some(ingest_file) = history_reader(source) {
+        return import_histories(source, ingest_file, paths, dry_run);
+    }
+    let [path] = paths else {
+        return import_usage();
+    };
+    match *source {
         "jsonl" => run_import(JsonlImporter, path, dry_run),
         "markdown" => run_import(MarkdownImporter, path, dry_run),
-        other => {
-            eprintln!("unknown importer `{other}` — available: jsonl, markdown");
-            ExitCode::from(2)
+        other => match ChatImporter::named(other) {
+            Some(chats) => run_import(chats, path, dry_run),
+            None => {
+                eprintln!(
+                    "unknown importer `{other}` — available: jsonl, markdown, {}, {}",
+                    ChatImporter::NAMES.join(", "),
+                    HISTORIES.join(", ")
+                );
+                ExitCode::from(2)
+            }
+        },
+    }
+}
+
+fn import_usage() -> ExitCode {
+    eprintln!("usage: concierge-plugin import <source> <path> [--dry-run]");
+    eprintln!("       concierge-plugin import <harness> <file>...");
+    ExitCode::from(2)
+}
+
+/// The harnesses whose own history files the app captures by itself, and which can also be
+/// imported by hand: an old file, or one from another computer.
+const HISTORIES: [&str; 7] = [
+    "aider",
+    "antigravity",
+    "claude-app",
+    "codex",
+    "continue",
+    "cursor",
+    "gemini",
+];
+
+type HistoryReader = fn(&Path, &MemCli, &Path) -> std::io::Result<IngestReport>;
+
+fn history_reader(harness: &str) -> Option<HistoryReader> {
+    Some(match harness {
+        "aider" => concierge_adapter_aider::ingest_file::<MemCli>,
+        "antigravity" => concierge_adapter_antigravity::ingest_file::<MemCli>,
+        "claude-app" => concierge_adapter_claude_app::ingest_file::<MemCli>,
+        "codex" => concierge_adapter_codex::ingest_file::<MemCli>,
+        "continue" => concierge_adapter_continue::ingest_file::<MemCli>,
+        "cursor" => concierge_adapter_cursor::ingest_file::<MemCli>,
+        "gemini" => concierge_adapter_gemini::ingest_file::<MemCli>,
+        _ => return None,
+    })
+}
+
+fn import_histories(
+    harness: &str,
+    ingest_file: HistoryReader,
+    paths: &[&str],
+    dry_run: bool,
+) -> ExitCode {
+    if paths.is_empty() {
+        return import_usage();
+    }
+    if dry_run {
+        eprintln!("import {harness} has no --dry-run; nothing was imported");
+        return ExitCode::from(2);
+    }
+    let mem = MemCli::new(workdir());
+    let mut failed = false;
+    for path in paths {
+        match ingest_file(Path::new(path), &mem, &workdir()) {
+            Ok(report) => {
+                println!("{path}");
+                failed |= finish_ingest(&report) != ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("import failed: cannot read {path}: {error}");
+                failed = true;
+            }
         }
     }
+    if failed {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// Shared backfill path for any [`Importer`]: read the source read-only, then

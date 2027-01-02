@@ -7,7 +7,7 @@
 //! for the IPLD writes. Observe-only (Tier 4): reads Continue's own files, never
 //! proxies, never touches keys.
 //!
-//! Mapping (ported from `adapters/continue/translate.py`):
+//! Mapping (also in `adapters/continue/README.md`):
 //! - `workspaceDirectory` → `SessionStarted { cwd }`
 //! - `title` → `MemoryRecorded`
 //! - message role `user` → `UserPrompt`

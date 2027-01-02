@@ -43,7 +43,7 @@ Add the following to your `claude_desktop_config.json`:
 }
 ```
 
-### 3. Translate Transcripts via CLI
+### 3. Import Transcripts by Hand
 ```sh
-python3 adapters/claude-app/translate.py ~/.config/Claude/history.json | concierge-plugin ingest -
+concierge-plugin import claude-app ~/.config/Claude/history.json
 ```

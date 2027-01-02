@@ -23,14 +23,12 @@ Walks the event stream (per `openhands/events/serialization/`):
 
 ## Use
 ```sh
-python3 translate.py traj.json | concierge-plugin ingest -
+concierge-plugin import openhands traj.json
 ```
-Content-addressed ingest de-dupes by CID, so re-importing is safe.
+Records are named by their content, so importing the same file again adds nothing.
 
-## Test
-```sh
-python3 test_translate.py     # 7 self-contained unit tests
-```
+## Code and tests
+In Rust, in `crates/adapter-jsonl/src/chats.rs`: `cargo test -p concierge-adapter-jsonl chats`.
 
 ## Grounding note
 Built from the OpenHands event model (action/observation events with

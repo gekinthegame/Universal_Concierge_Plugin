@@ -24,18 +24,16 @@ Reads the session's `history` (per Continue's `core/index.d.ts` `Session` /
 `content` may be a string or an array of `{type:"text", text}` parts — both are handled.
 
 ## Use
-```sh
-# one session
-python3 translate.py ~/.continue/sessions/<id>.json | concierge-plugin ingest -
-# all of them
-python3 translate.py ~/.continue/sessions/*.json | concierge-plugin ingest -
-```
-Content-addressed ingest de-dupes by CID, so re-importing is safe.
+The app captures these by itself once the harness is attached in the Brain tab. To import
+files by hand, such as old ones or ones from another computer:
 
-## Test
 ```sh
-python3 test_translate.py     # 7 self-contained unit tests
+concierge-plugin import continue ~/.continue/sessions/*.json
 ```
+Records are named by their content, so importing the same file again adds nothing.
+
+## Code and tests
+In Rust, in `crates/adapter-continue`: `cargo test -p concierge-adapter-continue`.
 
 ## Grounding note
 Built from Continue's published `Session`/`ChatHistoryItem`/`ChatMessage` type

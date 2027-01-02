@@ -271,6 +271,11 @@ pub fn utc_date(unix_secs: u64) -> String {
     mem::tombstones::iso8601(unix_secs)[0..10].to_string()
 }
 
+/// A Unix timestamp as an RFC 3339 time in UTC (`2027-01-02T08:30:00Z`).
+pub fn utc_time(unix_secs: u64) -> String {
+    mem::tombstones::iso8601(unix_secs)
+}
+
 /// Today's UTC date — the fallback for events that arrive without a timestamp
 /// (e.g. markdown backfill sets `ts = ""`).
 pub fn utc_today() -> String {

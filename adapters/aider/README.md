@@ -19,15 +19,16 @@ Parses the Markdown by line prefix (per aider's `io.py append_chat_history`):
 | other `> …` console lines (tokens, warnings) | skipped |
 
 ## Use
-```sh
-python3 translate.py /path/to/repo/.aider.chat.history.md | concierge-plugin ingest -
-```
-Content-addressed ingest de-dupes by CID, so re-importing after more aider use is safe.
+The app captures these by itself once the harness is attached in the Brain tab. To import
+files by hand, such as old ones or ones from another computer:
 
-## Test
 ```sh
-python3 test_translate.py     # 7 self-contained unit tests
+concierge-plugin import aider /path/to/repo/.aider.chat.history.md
 ```
+Records are named by their content, so importing the same file again adds nothing.
+
+## Code and tests
+In Rust, in `crates/adapter-aider`: `cargo test -p concierge-adapter-aider`.
 
 ## Grounding note
 Built from aider's documented history format (`# aider chat started at`, `#### `

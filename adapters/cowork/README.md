@@ -35,34 +35,26 @@ extended-thinking rides the `model_response` (and the tool_use issued in the sam
 as `reasoning = {text, source:"thinking"}`, so the "why" stays with the step.
 
 ## Use
-
 ```sh
-python3 translate.py /path/to/session.jsonl | concierge-plugin ingest -
-python3 translate.py /path/to/sessions-dir  | concierge-plugin ingest -   # every *.jsonl
-python3 translate.py | concierge-plugin ingest -                          # best-effort default
+concierge-plugin import cowork /path/to/session.jsonl
+concierge-plugin import cowork ~/Library/Application\ Support/Claude/local-agent-mode-sessions   # every *.jsonl in it
 ```
+Records are named by their content, so importing the same file again adds nothing.
 
-The default location is probed best-effort
-(`~/Library/Application Support/Claude/local-agent-mode-sessions`), or set
-`CONCIERGE_COWORK_TRANSCRIPTS` to point at your transcripts explicitly.
-
-## Test
-
-```sh
-python3 test_translate.py     # 6 tests, incl. a .jsonl round-trip
-```
+## Code and tests
+In Rust, in `crates/adapter-jsonl/src/chats.rs`: `cargo test -p concierge-adapter-jsonl chats`.
 
 ## Note on grounding
 
 Built against the Claude Agent SDK / Claude Code transcript schema (the same format the
 `claude-code` adapter parses). Cowork's on-disk transcript **location** is not yet stable
-across versions and was not confirmed on the build machine — point `translate.py` at a real
-Cowork transcript (or set `CONCIERGE_COWORK_TRANSCRIPTS`) and confirm the path once. The
+across versions and was not confirmed on the build machine — point the import at a real
+Cowork transcript and confirm the path once. The
 reader tolerates missing fields and version drift; meta/summary lines are skipped.
 
 ## Surfacing it in the Brain tab (follow-on)
 
-This script is the adapter *core*. To make Cowork appear as an attachable harness in the
+The importer is the adapter *core*. To make Cowork appear as an attachable harness in the
 GUI's Brain tab (alongside Antigravity / Claude Code — "attach to capture into memory"),
 the GUI still needs a `cowork` harness row + `/api/cowork/attach|detach|ingest` endpoints
 and a transcript-presence check, mirroring the existing harness wiring. Tracked separately.

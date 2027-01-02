@@ -25,15 +25,13 @@ human-readable trace under `logs/` — this adapter reads the **structured JSON*
 
 ## Use
 ```sh
-python3 translate.py run.json | concierge-plugin ingest -      # array or {history:[…]}
-python3 translate.py run.jsonl | concierge-plugin ingest -     # one cycle per line
+concierge-plugin import autogpt run.json      # an array, one cycle, or {history:[…]}
+concierge-plugin import autogpt run.jsonl     # one cycle per line
 ```
-Content-addressed ingest de-dupes by CID, so re-importing is safe.
+Records are named by their content, so importing the same file again adds nothing.
 
-## Test
-```sh
-python3 test_translate.py     # 8 self-contained unit tests
-```
+## Code and tests
+In Rust, in `crates/adapter-jsonl/src/chats.rs`: `cargo test -p concierge-adapter-jsonl chats`.
 
 ## Grounding note
 Built from AutoGPT's documented cycle-response contract (`thoughts.{text,reasoning,
@@ -41,4 +39,4 @@ plan,criticism,speak}` + `command.{name,args}`). No local AutoGPT run was on the
 build machine to validate against — confirm against your real run; the parser
 accepts a JSON array, JSONL, a single cycle, or a `{ai_name, ai_goals, history:[…]}`
 wrapper. AutoGPT command names vary by version; file detection covers the common
-`write_to_file`/`read_file` set — extend `_WRITE_CMDS`/`_READ_CMDS` if yours differ.
+`write_to_file`/`read_file` set — extend `autogpt_cycle` if yours differ.

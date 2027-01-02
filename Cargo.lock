@@ -1182,8 +1182,14 @@ dependencies = [
 name = "concierge-plugin"
 version = "0.1.4"
 dependencies = [
+ "concierge-adapter-aider",
+ "concierge-adapter-antigravity",
  "concierge-adapter-claude-app",
  "concierge-adapter-claude-code",
+ "concierge-adapter-codex",
+ "concierge-adapter-continue",
+ "concierge-adapter-cursor",
+ "concierge-adapter-gemini",
  "concierge-adapter-hermes",
  "concierge-adapter-jsonl",
  "concierge-core",

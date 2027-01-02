@@ -10,7 +10,7 @@
 //! just a different on-disk format. Observe-only (Tier 4): it reads Codex's own
 //! files, never proxies traffic, never touches keys.
 //!
-//! Mapping (ported from `adapters/codex/translate.py`):
+//! Mapping (also in `adapters/codex/README.md`):
 //! - `session_meta` → `SessionStarted { cwd }`
 //! - `response_item/message` role=user → `UserPrompt`
 //! - `response_item/message` role=assistant → `ModelResponse` (+ held reasoning)

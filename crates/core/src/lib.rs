@@ -70,8 +70,9 @@ pub mod youtube;
 
 pub use actor::{verify_actor_certificate, ActorCertificate, ActorError, ACTOR_CERT_VERSION};
 pub use binding::{
-    cid_from_link, cid_link, mail_notice, utc_date, utc_today, BindExpect, Cid, CidOrName,
-    CoreBinding, GcPolicy, GcReport, MemCli, Node, PublishReceipt, Record, RoomMail, StoreStats,
+    cid_from_link, cid_link, mail_notice, utc_date, utc_time, utc_today, BindExpect, Cid,
+    CidOrName, CoreBinding, GcPolicy, GcReport, MemCli, Node, PublishReceipt, Record, RoomMail,
+    StoreStats,
 };
 pub use binding::{OwnerSigner, MIN_OWNER_PASSPHRASE};
 pub use binding::{TelegramIngress, TelegramSay, TelegramSend};

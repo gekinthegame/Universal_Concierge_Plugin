@@ -37,10 +37,9 @@ pub fn source_id_for(path: &Path) -> String {
     format!("aider-{hash:016x}")
 }
 
-/// Normalize Aider's session timestamp to ISO-8601, matching the reference
-/// translate.py and what downstream date handling expects. Aider writes
-/// `datetime.now().strftime("%Y-%m-%d %H:%M:%S")` (e.g. `2025-03-07 17:45:00`,
-/// local time, labeled `Z` like the reference). Tolerant: anything unparseable
+/// Normalize Aider's session timestamp to ISO-8601, which downstream date handling
+/// expects. Aider writes `datetime.now().strftime("%Y-%m-%d %H:%M:%S")` (e.g.
+/// `2025-03-07 17:45:00`, local time, labeled `Z`). Tolerant: anything unparseable
 /// becomes the epoch. No date dependency — the format is fixed.
 fn iso_ts(raw: &str) -> String {
     const EPOCH: &str = "1970-01-01T00:00:00Z";
