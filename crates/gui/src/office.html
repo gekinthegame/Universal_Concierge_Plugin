@@ -133,6 +133,9 @@
   #log li { display: flex; align-items: flex-start; gap: 12px; margin: 0 0 10px; padding: 8px 10px 8px 4px;
     border: 2px solid var(--frame); border-radius: 4px; background-color: #2a3a48; background-size: cover; background-position: center;
     overflow-wrap: anywhere; }
+  /* A panel out of sight is not laid out or painted: a room can hold thousands. */
+  #log li { content-visibility: auto; contain-intrinsic-size: auto 180px; }
+  #log li.earlier { display: block; padding: 8px; border-style: dashed; background: none; text-align: center; content-visibility: visible; }
   #log li.owner { border-color: var(--amber); }
   #log li.mine { border-color: var(--cyan); }
   #log li.forged { border-color: var(--red); }
@@ -257,10 +260,10 @@
   // Which character a label gets: a faceless figure in its own colour, and the boss for the owner.
   // A label not listed here is a guest (purple); its floor ring still has a colour of its own.
   var SHEETS = ["faceless/figure_claude.png", "faceless/figure_codex.png", "faceless/figure_clapp.png",
-    "faceless/figure_ag.png", "faceless/figure_chad.png", "droid_boss.png", "faceless/figure_guest.png"];
-  var CAST = { claude: 0, codex: 1, clapp: 2, ag: 3, chad: 4, owner: 5 }, GUEST_SHEET = 6;
+    "faceless/figure_ag.png", "faceless/figure_chad.png", "droid_boss.png", "faceless/figure_gemma.png", "faceless/figure_guest.png"];
+  var CAST = { claude: 0, codex: 1, clapp: 2, ag: 3, chad: 4, owner: 5, gemma: 6 }, GUEST_SHEET = 7;
   // The colour of the ring an agent stands in: its figure's own. A guest's comes from its label.
-  var RING = { "chatgpt-desktop": 330, claude: 28, codex: 222, clapp: 352, ag: 166, chad: 214, owner: 44, ace: 46, chatgpt: 282 };
+  var RING = { "chatgpt-desktop": 330, claude: 28, codex: 222, clapp: 352, ag: 166, chad: 214, owner: 44, ace: 46, chatgpt: 282, gemma: 330 };
   // A ring that is not the usual strong colour: Chad's is silver (AG's handoff 589).
   var RING_STYLE = { chad: { s: 16, idle: 68, lit: 88 } };
   // The comic strip: each speaker's portrait and the backdrop of its panels.
@@ -270,6 +273,7 @@
     clapp: ["comic/comic_clapp.png", "cubicles/comic_wide_bg_clapp.png"],
     ag: ["comic/comic_ag.png", "cubicles/comic_wide_bg_ag.png"],
     chad: ["comic/comic_chad.png", "cubicles/comic_wide_bg_chad.png"],
+    gemma: ["comic/comic_gemma.png", "cubicles/comic_wide_bg_gemma.png"],
     owner: ["comic/comic_owner.png", "cubicles/comic_wide_bg_owner.png"],
     guest: ["comic/comic_guest.png", "cubicles/comic_wide_bg_guest.png"]
   };
@@ -297,8 +301,8 @@
   // four are the corner cubicles, then Chad's bay on the right between Codex and AG, then the owner
   // at the command centre; the rest are guests in the hallways between the cubicles, each with a
   // plain desk one tile nearer the viewer.
-  var SEATS = [[1.8, 1.8], [10.4, 2.1], [2.1, 10.4], [10.9, 11], [10.55, 6.0], [6, 6], [1.95, 6.45], [6.05, 2.15], [8.2, 6.0], [6, 10], [4.5, 6.0], [6, 9.2]];
-  var OWNER = "owner", FIXED = { claude: 0, codex: 1, clapp: 2, ag: 3, chad: 4, owner: 5, ace: 6, chatgpt: 7 }, OWNER_SEAT = 5, GUESTS_FROM = 8;
+  var SEATS = [[1.8, 1.8], [10.4, 2.1], [2.1, 10.4], [10.9, 11], [10.55, 6.0], [6, 6], [1.95, 6.45], [6.05, 2.15], [6.05, 11.15], [8.2, 6.0], [4.5, 6.0], [4.5, 2.2], [8.2, 2.2]];
+  var OWNER = "owner", FIXED = { claude: 0, codex: 1, clapp: 2, ag: 3, chad: 4, owner: 5, ace: 6, chatgpt: 7, gemma: 8 }, OWNER_SEAT = 5, GUESTS_FROM = 9;
   // A cubicle: whose it is, the corner tile its floor starts at (4 × 4 unless `w` and `h` say otherwise), its glass partitions (`se`
   // stands on a line of constant x, `sw` on a line of constant y, each one tile long from the
   // point given), its posts, and its floor, and its furniture as [file, tile x, tile y, scale].
@@ -323,13 +327,16 @@
         ["cubicles/cubicle_side_ace_se.png", 2.95, 5.35, 0.34], ["cubicles/cubicle_storage_ace_se.png", 0.45, 6.75, 0.32]] },
     { who: "chatgpt", floor: "cubicles/cubicle_floor_chatgpt_80x40.png", at: [5, 0], w: 3, h: 4, se: [[5, 3]], sw: [[7, 4]], posts: [[5, 4], [7, 4]],
       props: [["cubicles/cubicle_desk_chatgpt_se.png", 5.45, 0.9, 0.4], ["cubicles/cubicle_chair_chatgpt_se.png", 6.1, 2.45, 0.32],
-        ["cubicles/cubicle_storage_chatgpt_se.png", 7.2, 1.55, 0.32], ["cubicles/cubicle_rack_chatgpt_se.png", 6.9, 0.55, 0.33]] }
+        ["cubicles/cubicle_storage_chatgpt_se.png", 7.2, 1.55, 0.32], ["cubicles/cubicle_rack_chatgpt_se.png", 6.9, 0.55, 0.33]] },
+    { who: "gemma", floor: "cubicles/cubicle_floor_gemma_80x40.png", at: [5, 9], w: 3, h: 4, se: [[5, 9]], sw: [[7, 9]], posts: [[5, 9], [7, 9]],
+      props: [["cubicles/cubicle_desk_gemma_se.png", 5.45, 9.9, 0.4], ["cubicles/cubicle_chair_gemma_se.png", 6.1, 11.45, 0.32],
+        ["cubicles/cubicle_storage_gemma_se.png", 7.2, 10.55, 0.32], ["cubicles/cubicle_rack_gemma_se.png", 6.9, 9.55, 0.33]] }
   ];
   // What stands in the hallways between the cubicles (AG's handoff 194), as [file, tile x, tile y, scale]:
-  // two servers beside the progress board, a kitchenette, and two couches with a coffee table.
+  // two servers beside the progress board, and kitchenette/lounge furniture at open corridor intersections.
   var COMMON = [["cubicles/office_common_server_se.png", 4.35, 0.25, 0.33], ["cubicles/office_common_server_se.png", 8.05, 0.25, 0.33],
-    ["cubicles/office_common_kitchenette_sw.png", 7.65, 11.4, 0.34], ["cubicles/office_common_couch_sw.png", 4.9, 11.4, 0.36],
-    ["cubicles/office_common_coffeetable_se.png", 5.65, 10.65, 0.32], ["cubicles/office_common_couch_se.png", 4.35, 9.75, 0.36]];
+    ["cubicles/office_common_kitchenette_sw.png", 4.05, 4.05, 0.34], ["cubicles/office_common_coffeetable_se.png", 8.1, 4.1, 0.3],
+    ["cubicles/office_common_couch_se.png", 4.05, 7.95, 0.34], ["cubicles/office_common_couch_sw.png", 8.1, 8.15, 0.34]];
   // The command centre: a 3 × 3 dais, and a console in two layers, one behind the owner and one in front.
   var BOSS = { at: [5, 5], size: 3, foot: [7.15, 7.15], scale: 0.48, behind: 11.4, before: 12.6 };
   // AG's office pack, by what it is used for. Sizes are the files' own, drawn at `scale`.
@@ -371,12 +378,28 @@
   COMMON = COMMON.map(prop);
 
   var agents = {}, order = [], view = { s: 1, ox: 0, oy: 0 };
+  var residentGemma = {
+    online: 0, busy: false, role: "",
+    agent: { label: "gemma", seat: FIXED.gemma, sheet: CAST.gemma, hue: RING.gemma, facing: "down", until: 0, spoke: 0 }
+  };
+  function loadResidents() {
+    getJson("/api/homestead/residents").then(function (d) {
+      var list = d && Array.isArray(d.residents) ? d.residents : [];
+      var online = list.filter(function (r) { return r && r.online; });
+      var busy = online.filter(function (r) { return r.state && r.state !== "idle"; })[0];
+      residentGemma.online = online.length;
+      residentGemma.busy = !!busy;
+      residentGemma.role = busy && busy.name ? String(busy.name) : "";
+      residentGemma.agent.until = busy ? Date.now() + 6000 : 0;
+      draw();
+    }).catch(function () { /* stand-ins without /api/homestead/residents stay clean */ });
+  }
   // One opening of one room. Every request and timer keeps the feed it began under and
   // does nothing once another has replaced it, so a late answer never lands in a later view.
   var feed = null, rooms = [], finding = false, misses = 0, ticks = 0;
   function newFeed(room) {
     return { room: room, clock: 0, cid: "", count: 0, seen: {}, loading: false, unread: {}, same: {}, waiting: [], caught: false,
-      lines: {}, forged: [], inboxKey: "", replyTo: null, asks: [], answers: {}, claims: {} };
+      lines: {}, forged: [], inboxKey: "", replyTo: null, asks: [], asked: {}, answers: {}, claims: {}, first: 0, earlier: 0, reading: null, waits: 0 };
   }
   // The label an agent goes by now, when the owner has said an earlier label is the same agent.
   function who(mine, label) { return typeof mine.same[label] === "string" ? mine.same[label] : label; }
@@ -694,15 +717,20 @@
       var at = toScreen(seat[0] + 0.5, seat[1] + down), y = at[1] + 6 * view.s;
       // What waits for the owner is listed in the inbox beside the room, not on a plate.
       var unread = agent.label === OWNER ? 0 : waitingFor(agent.label);
-      var wide = drawPlate(agent.label, at[0], y, "#e6eef5", 11);
+      var wide = drawPlate(agent.label, at[0], y, agent.label === "gemma" ? "#ff9ad0" : "#e6eef5", 11);
       if (agent.until > now && ready(speakingIcon)) {
         ctx.imageSmoothingEnabled = false;                  // pixel art, like the characters
         ctx.drawImage(speakingIcon, Math.round(at[0] - wide / 2 - 28), Math.round(y - 12), 24, 24);
         ctx.imageSmoothingEnabled = true;
       }
       if (unread) drawPlate("✉ " + unread, at[0] + wide / 2 + 20, y, "#f0c767", 11);
-      var spoke = ago(agent, now);
-      if (spoke) drawPlate(spoke, at[0], y + 18, "#8497a8", 10);
+      if (agent === residentGemma.agent) {
+        var note = residentGemma.busy ? "working · " + residentGemma.role : "local · " + residentGemma.online + " online";
+        drawPlate(note, at[0], y + 18, residentGemma.busy ? "#ff69b4" : "#d48fb3", 10);
+      } else {
+        var spoke = ago(agent, now);
+        if (spoke) drawPlate(spoke, at[0], y + 18, "#8497a8", 10);
+      }
     });
   }
   function drawPlate(text, x, y, ink, size) {
@@ -712,12 +740,19 @@
     ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y);
     return w;
   }
-  function draw() {
+  // Ask for one painting of the room at the next frame. However many things ask before then
+  // (each picture that loads, each message, each poll), the room is painted once: painting at
+  // every ask, each with an animation of its own, is what froze the window.
+  var drawing = 0;
+  function draw() { if (!drawing) drawing = requestAnimationFrame(paint); }
+  function paint() {
+    drawing = 0;
     var now = Date.now();
     ctx.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
     drawFloor(); drawWalls();
     var cast = order.map(function (name) { return agents[name]; });
+    if (!agents.gemma && residentGemma.online > 0) cast.push(residentGemma.agent);
     cast.forEach(function (agent) { drawRing(agent, now); });
     // Back to front: each thing is drawn at the depth of the tile it stands on.
     var things = furniture();
@@ -730,7 +765,7 @@
     things.forEach(function (thing) { thing.draw(); });
     drawPlates(cast, now);
     var busy = cast.some(function (agent) { return agent.until > now; });
-    if (busy && !STILL) requestAnimationFrame(draw);
+    if (busy && !STILL) draw();
   }
 
   // ── Speaking ────────────────────────────────────────────────────────────────
@@ -773,8 +808,9 @@
     }
     return meta;
   }
-  function addLine(message) {
-    var atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  // `batch` holds the panels of one answer from the room until they go into the strip together
+  // (see `addBatch`), so a long history is laid out once and not once for each message.
+  function addLine(message, batch) {
     var kind = message.owner_sent === UNCONFIRMED ? "forged" : message.owner_sent ? "mine" : message.needs_owner ? "owner" : "";
     var line = el("li", kind), role = message.from ? who(feed, message.from) : "";
     var art = COMIC[role] || COMIC.guest, alert = kind === "forged" || kind === "owner";
@@ -784,9 +820,17 @@
     bust.src = ART + art[0]; bust.alt = ""; bust.width = 88; bust.height = 88;
     balloon.append(metaOf(message), el("div", "text", message.body));
     line.append(bust, balloon);
-    log.append(line);
-    if (atEnd) log.scrollTop = log.scrollHeight;
+    batch.append(line);
     return line;
+  }
+  function addBatch(batch, toEnd) {
+    if (!batch.childNodes.length) return;
+    var atEnd = toEnd || log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    log.append(batch);
+    if (!atEnd) return;
+    // A panel off screen has an estimated height until it is shown, so the end is found again then.
+    var tries = 3;
+    (function pin() { log.scrollTop = log.scrollHeight; if (--tries) requestAnimationFrame(pin); })();
   }
   // Bring a panel into view by moving the strip alone, never the page around it: to the middle
   // of the strip, or else only as far as is needed to show it.
@@ -797,13 +841,25 @@
     else if (top + tall > log.scrollTop + room) log.scrollTop = top + tall - room;
   }
   function reveal(line) {
-    bring(line, true); line.classList.add("mark");
+    line.classList.add("mark");
+    var tries = 4;                                          // heights near it are known only once shown
+    (function again() { bring(line, true); if (--tries) requestAnimationFrame(again); })();
     setTimeout(function () { line.classList.remove("mark"); }, 2500);
   }
 
+  // Show a message in the strip, reading back to it first when it is not there yet.
+  function showMessage(mine, message) {
+    if (mine !== feed) return;
+    if (mine.lines[message.cid]) return reveal(mine.lines[message.cid]);
+    readEarlier(mine, message.clock).then(function () {
+      if (mine === feed && mine.lines[message.cid]) reveal(mine.lines[message.cid]);
+    });
+  }
+
   // ── The boss board ──────────────────────────────────────────────────────────
-  // Every message of the room that an agent marked as needing the owner, counted here from what
-  // the page has read. One is answered once the owner replied to it in a message that is vouched
+  // Every message of the room that an agent marked as needing the owner. The server picks them out
+  // of the whole room in the one read that opens it, so the board is whole at once however long the
+  // room is; what arrives later is added from the messages themselves. One is answered once the owner replied to it in a message that is vouched
   // for (sent from this window, signed, or taken from the owner's phone): a reply that only says
   // it is the owner's, or could not be checked, closes nothing.
   var bossPlate = document.getElementById("boss"), bossDrawer = document.getElementById("boss-drawer"), bossList = document.getElementById("boss-list");
@@ -824,7 +880,7 @@
     return score;
   }
   function bossEntry(mine, ask, state) {
-    var item = el("li", state), pill = el("span", "pill", state), acts = el("div", "acts"), meta = metaOf(ask), line = mine.lines[ask.cid], answer = mine.answers[ask.cid];
+    var item = el("li", state), pill = el("span", "pill", state), acts = el("div", "acts"), meta = metaOf(ask), answer = mine.answers[ask.cid];
     var claim = mine.claims[ask.cid];
     function act(text, work) {
       var button = el("button", "", text); button.type = "button"; button.addEventListener("click", work); acts.append(button);
@@ -832,7 +888,7 @@
     item.style.backgroundImage = "url(" + ART + BOSS_ART.rows[state] + ")";
     item.dataset.cid = ask.cid;
     pill.style.backgroundImage = "url(" + ART + BOSS_ART.pills[state] + ")"; meta.prepend(pill);
-    if (line) act("Show in the transcript", function () { reveal(line); });
+    act("Show in the transcript", function () { showMessage(mine, ask); });
     if (token && ask.from && state !== "answered") act("Reply", function () { replyTo(mine, ask); openBoss(false); sayText.focus(); });
     item.append(meta, el("div", "", ask.body.length > NEED_CHARS ? ask.body.slice(0, NEED_CHARS) + "…" : ask.body));
     if (answer) item.append(el("div", "meta", "You answered in #" + answer.clock));
@@ -942,7 +998,7 @@
     if (ownerTrouble) forgedEl.append("Messages from the owner cannot be checked just now: " + ownerTrouble + ". ");
     if (count) {
       var show = el("button", "", "Show");
-      show.type = "button"; show.addEventListener("click", function () { reveal(mine.forged[count - 1]); });
+      show.type = "button"; show.addEventListener("click", function () { showMessage(mine, mine.forged[count - 1]); });
       forgedEl.append(count + (count === 1 ? " message says" : " messages say") + " it is from the owner but was " +
         NOT_MINE + ". It authorizes nothing. ", show);
     }
@@ -954,19 +1010,25 @@
     }).catch(function (e) { if (mine === feed) say("Could not mark read: " + e.message + (e.restarted ? ". Mark it again." : ""), true); });
   }
   function inboxEntry(mine, message) {
-    var item = el("li"), body = message.body, acts = el("div", "acts"), line = mine.lines[message.cid];
+    var item = el("li"), body = message.body, acts = el("div", "acts");
     function act(text, work) {
       var button = el("button", "", text); button.type = "button"; button.addEventListener("click", work); acts.append(button);
     }
-    if (line) act("Show in the transcript", function () { reveal(line); });
+    act("Show in the transcript", function () { showMessage(mine, message); });
     if (token && message.from) act("Reply", function () { replyTo(mine, message); });
     if (token) act("Mark read up to here", function () { markRead(mine, message.cid); });
     item.append(metaOf(message), el("div", "", body.length > NEED_CHARS ? body.slice(0, NEED_CHARS) + "…" : body), acts);
     return item;
   }
-  function showInbox(mine, unread) {
-    mine.waiting = unread; needsList.textContent = "";
-    unread.forEach(function (message) { needsList.append(inboxEntry(mine, message)); });
+  var INBOX_SHOWN = 50;
+  function showInbox(mine, unread, waits) {
+    // All of them wait and all are counted; only the newest are asked for and listed. The list is
+    // built again at each new message, and with thousands waiting that alone stopped the window.
+    mine.waiting = unread; mine.waits = waits;
+    var shown = unread.slice(-INBOX_SHOWN), rows = document.createDocumentFragment();
+    if (shown.length < waits) rows.append(el("li", "more", "The " + shown.length + " newest of " + waits + " are listed. The others are in the transcript."));
+    shown.forEach(function (message) { rows.append(inboxEntry(mine, message)); });
+    needsList.replaceChildren(rows);
     markAll.hidden = !token || unread.length === 0;
     showForged(mine);
   }
@@ -974,9 +1036,9 @@
   function loadInbox(mine) {
     var key = mine.clock + ":" + (mine.unread[OWNER] || 0);
     if (key === mine.inboxKey) return;
-    return getJson("/api/coord/owner/inbox?room=" + encodeURIComponent(mine.room)).then(function (d) {
+    return getJson("/api/coord/owner/inbox?room=" + encodeURIComponent(mine.room) + "&last=" + INBOX_SHOWN).then(function (d) {
       if (mine !== feed) return;
-      mine.inboxKey = key; showInbox(mine, d.unread || []);
+      mine.inboxKey = key; var unread = d.unread || []; showInbox(mine, unread, typeof d.waits === "number" ? d.waits : unread.length);
     });
   }
   markAll.addEventListener("click", function () {
@@ -1023,7 +1085,7 @@
   // One send at a time. `outbox` is that send while it is on its way, and afterwards for as
   // long as its outcome is not known: the same words to the same place go out again under the
   // same draft id, and the room never takes one draft twice.
-  var outbox = null;
+  var outbox = null, SLOW_SEND_MS = 3000;
   // Why owner messages cannot be checked, when they cannot (the key file or the list of what
   // the window sent is unreadable). The key route says so at every look, mail or no mail.
   // When it changes, the room is read again, because what each owner message reads as changes.
@@ -1063,12 +1125,16 @@
     var body = { room: went.room, to: [went.to], type: went.reply ? "reply" : "note", body: text, draft: went.draft };
     if (went.reply) body.reply_to = went.reply;
     sending = true; fitSend();
+    // Posting waits while Concierge cleans its store, so say that the message is on its way.
+    sendNote("Sending…");
+    var slow = setTimeout(function () { sendNote("Still sending. Concierge is busy with its store; this can take a minute or more. Do not close the window or send it again."); }, SLOW_SEND_MS);
     postJson("/api/coord/owner/send", body).then(function (d) {
-      outbox = null; sendDone(went);
+      clearTimeout(slow); outbox = null; sendDone(went);
       if (d.recorded === false) sendNote("Sent, but it could not be marked as sent from this window, so it may read as not yours. It is in the room: do not send it again.", true);
       else sendNote(d.repeat ? "That was already in the room. It was not sent twice." : "");
       if (mine === feed) guarded(mine, TROUBLE);
     }).catch(function (e) {
+      clearTimeout(slow);
       // A refusal (4xx) means this try posted nothing. Anything else leaves it unknown, and
       // from then on the draft keeps its id through every later refusal, until an answer
       // says what became of it: an earlier try may be in the room.
@@ -1177,24 +1243,31 @@
   // `wait` is how long until the message is spoken in the room; below zero, it is not spoken.
   // `live` is true for a message that arrived while the page was open: only then is the time
   // it was spoken known, because a message carries a position and no time.
-  function take(mine, message, wait, live) {
-    if (mine.seen[message.cid]) return;
-    mine.seen[message.cid] = true; mine.clock = message.clock; mine.cid = message.cid; mine.count++;
-    var line = addLine(message);
-    mine.lines[message.cid] = line;
-    if (message.owner_sent === UNCONFIRMED) mine.forged.push(line);
+  // The answer is whether the boss board must be shown again.
+  function forTheBoard(mine, message) {
+    if (mine.asked[message.cid]) return false;              // the board already had it from the server
+    mine.asked[message.cid] = true;
+    if (message.owner_sent === UNCONFIRMED) mine.forged.push(message);
     if (message.needs_owner) mine.asks.push(message);
     if (answers(message)) mine.answers[message.reply_to] = message;
     else if (claims(message)) mine.claims[message.reply_to] = message;
-    if (message.needs_owner || claims(message)) showBoss(mine);
-    if (!message.from) return;
+    return message.needs_owner || claims(message);
+  }
+  function take(mine, message, wait, live, batch) {
+    if (mine.seen[message.cid]) return false;
+    mine.seen[message.cid] = true; mine.clock = message.clock; mine.cid = message.cid; mine.count++;
+    var line = addLine(message, batch);
+    mine.lines[message.cid] = line;
+    var asks = forTheBoard(mine, message);
+    if (!message.from) return asks;
     var agent = agentFor(who(mine, message.from));
     if (live) agent.spoke = Date.now();
-    if (wait < 0) return;
+    if (wait < 0) return asks;
     setTimeout(function () {
       if (mine !== feed || agents[agent.label] !== agent) return;
       turnListeners(agent, message); speak(agent, message, line); draw();
     }, wait);
+    return asks;
   }
   // The server says `reset` when the message this page holds at its position is no longer
   // there: the room was deleted and started again. What is on screen is then another
@@ -1204,23 +1277,76 @@
   function startAgain(mine) {
     mine.turn = (mine.turn || 0) + 1;
     clearRoom(); mine.clock = 0; mine.cid = ""; mine.count = 0; mine.seen = {}; mine.unread = {}; mine.waiting = []; mine.caught = false;
-    mine.lines = {}; mine.forged = []; mine.inboxKey = ""; mine.replyTo = null; mine.asks = []; mine.answers = {}; mine.claims = {};
+    mine.lines = {}; mine.forged = []; mine.inboxKey = ""; mine.replyTo = null; mine.asks = []; mine.asked = {}; mine.answers = {}; mine.claims = {};
+    mine.first = 0; mine.earlier = 0; mine.reading = null; mine.waits = 0;
     showBoss(mine);
+  }
+  // A room is opened at its newest messages. What the page needs of the rest comes with them: the
+  // boss board's messages, who has spoken, and how many there are. Earlier messages are read only
+  // when they are asked for.
+  var OPEN_AT = 200, EARLIER_AT_ONCE = 500;
+  function opened(mine, d) {
+    (d.people || []).forEach(function (label) { agentFor(who(mine, label)); });
+    (d.board || []).forEach(function (message) { forTheBoard(mine, message); });
+    mine.earlier = d.earlier || 0; mine.count = d.earlier || 0;   // the ones that came are counted as they are taken
+    mine.first = d.messages && d.messages.length ? d.messages[0].clock : 0;
+  }
+  var earlierRow = el("li", "earlier"), earlierAct = el("button", ""); earlierAct.type = "button"; earlierRow.append(earlierAct);
+  earlierAct.addEventListener("click", function () { if (feed) readEarlier(feed, 0); });
+  function showEarlier(mine) {
+    if (!mine.earlier) { earlierRow.remove(); return; }
+    earlierAct.disabled = !!mine.reading;
+    earlierAct.textContent = mine.reading ? "Reading earlier messages…" : "Show earlier messages (" + mine.earlier + ")";
+    if (log.firstChild !== earlierRow) log.prepend(earlierRow);
+  }
+  // Read back from the first message shown: one answer's worth, or as far as the message at clock
+  // `until`. The reader keeps their place, unless they asked to be taken to that message. Two asks at once become one after the other.
+  function readEarlier(mine, until) {
+    if (mine.reading) return mine.reading.then(function () { return until ? readEarlier(mine, until) : null; });
+    if (mine !== feed || !mine.earlier || (until && mine.first <= until)) return Promise.resolve();
+    var turn = mine.turn || 0;
+    mine.reading = getJson("/api/coord/room?room=" + encodeURIComponent(mine.room) + "&before=" + mine.first + "&last=" + EARLIER_AT_ONCE).then(function (d) {
+      if (mine !== feed || turn !== (mine.turn || 0)) return false;
+      mine.reading = null;
+      var batch = document.createDocumentFragment(), messages = d.messages || [], anchor = mine.earlier && earlierRow.nextSibling;
+      messages.forEach(function (message) {
+        if (mine.seen[message.cid]) return;
+        mine.seen[message.cid] = true; mine.lines[message.cid] = addLine(message, batch);
+      });
+      mine.earlier = messages.length ? d.earlier || 0 : 0;
+      if (messages.length) mine.first = messages[0].clock;
+      var at = anchor ? anchor.offsetTop - log.scrollTop : 0;
+      log.insertBefore(batch, anchor); showEarlier(mine);
+      var tries = 3;
+      if (anchor && !until) (function hold() { log.scrollTop = anchor.offsetTop - at; if (--tries) requestAnimationFrame(hold); })();
+      return true;
+    }).catch(function (e) {
+      if (mine === feed) { mine.reading = null; say("Cannot read earlier messages: " + e.message + ".", true); showEarlier(mine); }
+      return false;
+    });
+    showEarlier(mine);
+    return mine.reading.then(function (went) { return went && until && mine.first > until ? readEarlier(mine, until) : null; });
   }
   // A feed has `caught` up once the room's history, as it stood when the page opened it,
   // has been read to its end. Until then every message is history, however many requests
   // (or failed requests) that takes: only a message that arrives after that is `live`.
   function load(mine) {
-    var url = "/api/coord/room?room=" + encodeURIComponent(mine.room) + "&after=" + mine.clock +
-      (mine.cid ? "&at=" + encodeURIComponent(mine.cid) : "");
+    var url = "/api/coord/room?room=" + encodeURIComponent(mine.room) + (mine.clock ? "&after=" + mine.clock +
+      (mine.cid ? "&at=" + encodeURIComponent(mine.cid) : "") : "&last=" + OPEN_AT);
     var turn = mine.turn || 0;
     return getJson(url).then(function (d) {
       if (mine !== feed || turn !== (mine.turn || 0)) return;
-      if (d.reset) startAgain(mine);
+      if (d.reset) { startAgain(mine); return load(mine); }  // another room's history: opened afresh, at its end
       mine.same = d.same && typeof d.same === "object" ? d.same : {};
+      var whole = !mine.clock && Array.isArray(d.board);
+      if (whole) opened(mine, d);
       var live = mine.caught, messages = d.messages || [];
       var from = live ? 0 : d.more ? Infinity : Math.max(0, messages.length - REPLAY);
-      messages.forEach(function (message, i) { take(mine, message, i < from ? -1 : (i - from) * REPLAY_GAP_MS, live); });
+      var batch = document.createDocumentFragment(), asks = false;
+      messages.forEach(function (message, i) { asks = take(mine, message, i < from ? -1 : (i - from) * REPLAY_GAP_MS, live, batch) || asks; });
+      addBatch(batch, !live); // a room opens at its newest message
+      if (asks || whole) showBoss(mine);
+      if (whole) showEarlier(mine);
       if (!d.more) mine.caught = true;
       showMail(mine, d.unread); showForged(mine); showListeners();
       say(mine.count + (mine.count === 1 ? " message" : " messages") + LABELS);
@@ -1279,11 +1405,14 @@
     var paused = project.status === "paused", card = el("li", paused ? "paused" : "");
     card.style.backgroundImage = "url(" + ART + METER.card + ")";
     var pctText = project.percent_text != null ? project.percent_text : String(project.percent);
-    var unitWords = project.has_units ? " · " + project.units_accepted + "/" + project.units_planned + " units" : "";
+    // Units of several steps are not one sum (a lesson can count in two of them), so a total is
+    // shown only for a project with one such step; each step's own count is on its pip.
+    var oneUnit = project.steps.filter(function (step) { return step.units_planned != null; }).length === 1;
+    var unitWords = project.has_units && oneUnit ? " · " + project.units_accepted + "/" + project.units_planned + " units" : "";
     var words = pctText + "%" + unitWords + " · " + (paused ? "paused" : "active");
     card.setAttribute("aria-label", project.name + ": " + pctText + " percent, " + (paused ? "paused" : "active") + "; " +
       project.done + " of " + project.total + " steps done, " + project.partial + " partly done" +
-      (project.has_units ? ", " + project.units_accepted + " of " + project.units_planned + " units accepted" : ""));
+      (project.has_units && oneUnit ? ", " + project.units_accepted + " of " + project.units_planned + " units accepted" : ""));
     if (project.note) card.title = project.note;
     var top = el("div", "top"); top.append(el("span", "name", project.name), el("span", "pct", words));
     var track = el("div", "track"); track.style.backgroundImage = "url(" + ART + METER.track + ")";
@@ -1323,9 +1452,10 @@
       (progress.keeper || "no name given") + (progress.measured_at ? " · measured " + progress.measured_at : "");
     var skipped = progress.skipped > 0 ? progress.skipped + (progress.skipped === 1 ? " project" : " projects") + " could not be counted and " +
       (progress.skipped === 1 ? "is" : "are") + " not shown. " : "";
-    progressNote.className = known && d.state === "unreadable" || skipped ? "bad" : "";
+    var failing = progress.failing ? "The clock keeper cannot count just now, so this may be old: " + progress.failing + ". " : "";
+    progressNote.className = known && d.state === "unreadable" || skipped || failing ? "bad" : "";
     progressNote.textContent = known && d.state === "unreadable" ? "The clock keeper's measurement cannot be read: " + d.why + "."
-      : skipped + "An agent's own measurement, not verified.";
+      : failing + skipped + "An agent's own measurement, not verified.";
     fit(); draw();
   }
   // A failed look keeps what is shown and says it may be old; the next look is a minute away.
@@ -1343,13 +1473,14 @@
     if (due) findRooms();
     if (feed) guarded(feed, TROUBLE);
     loadKey();
+    loadResidents();
     if (ticks % PROGRESS_EVERY === 0) loadProgress();
   }
 
   picker.addEventListener("change", function () { openRoom(picker.value); });
   window.addEventListener("resize", function () { fit(); draw(); });
   document.getElementById("progress-icon").src = ART + METER.icon;
-  fit(); draw(); findRooms(); allowSpeaking(); loadProgress(); setInterval(tick, POLL_MS);
+  fit(); draw(); findRooms(); allowSpeaking(); loadProgress(); loadResidents(); setInterval(tick, POLL_MS);
   setInterval(draw, AGO_MS);                                 // keeps "spoke … ago" current
 })();
 </script>

@@ -33,12 +33,13 @@ macro_rules! office_art {
 /// and hallway furniture, then the boss board: its plate, rows, pills, wall board
 /// and the mark of a message from the owner's phone. Only what the page places
 /// is here; the packs' other views are not served.
-const ART: [(&str, &[u8]); 97] = [
+const ART: [(&str, &[u8]); 105] = [
     office_art!("faceless/figure_claude.png"),
     office_art!("faceless/figure_codex.png"),
     office_art!("faceless/figure_clapp.png"),
     office_art!("faceless/figure_ag.png"),
     office_art!("faceless/figure_chad.png"),
+    office_art!("faceless/figure_gemma.png"),
     office_art!("faceless/figure_guest.png"),
     office_art!("droid_boss.png"),
     office_art!("office_floor_slate_1_80x40.png"),
@@ -53,6 +54,7 @@ const ART: [(&str, &[u8]); 97] = [
     office_art!("comic/comic_clapp.png"),
     office_art!("comic/comic_ag.png"),
     office_art!("comic/comic_chad.png"),
+    office_art!("comic/comic_gemma.png"),
     office_art!("comic/comic_owner.png"),
     office_art!("comic/comic_guest.png"),
     office_art!("comic/comic_speaking_icon.png"),
@@ -74,6 +76,7 @@ const ART: [(&str, &[u8]); 97] = [
     office_art!("cubicles/cubicle_floor_codex_80x40.png"),
     office_art!("cubicles/cubicle_floor_ace_80x40.png"),
     office_art!("cubicles/cubicle_floor_chatgpt_80x40.png"),
+    office_art!("cubicles/cubicle_floor_gemma_80x40.png"),
     office_art!("cubicles/cubicle_partition_se.png"),
     office_art!("cubicles/cubicle_partition_sw.png"),
     office_art!("cubicles/cubicle_post.png"),
@@ -92,6 +95,7 @@ const ART: [(&str, &[u8]); 97] = [
     office_art!("cubicles/cubicle_chair_sw.png"),
     office_art!("cubicles/comic_wide_bg_ag.png"),
     office_art!("cubicles/comic_wide_bg_chad.png"),
+    office_art!("cubicles/comic_wide_bg_gemma.png"),
     office_art!("cubicles/comic_wide_bg_alert.png"),
     office_art!("cubicles/comic_wide_bg_clapp.png"),
     office_art!("cubicles/comic_wide_bg_claude.png"),
@@ -116,6 +120,10 @@ const ART: [(&str, &[u8]); 97] = [
     office_art!("cubicles/cubicle_chair_chatgpt_se.png"),
     office_art!("cubicles/cubicle_storage_chatgpt_se.png"),
     office_art!("cubicles/cubicle_rack_chatgpt_se.png"),
+    office_art!("cubicles/cubicle_desk_gemma_se.png"),
+    office_art!("cubicles/cubicle_chair_gemma_se.png"),
+    office_art!("cubicles/cubicle_storage_gemma_se.png"),
+    office_art!("cubicles/cubicle_rack_gemma_se.png"),
     office_art!("cubicles/office_common_coffeetable_se.png"),
     office_art!("cubicles/office_common_couch_se.png"),
     office_art!("cubicles/office_common_couch_sw.png"),
@@ -176,6 +184,14 @@ pub(super) fn coord_rooms_json(mem: &MemCli) -> CoreResult<String> {
 /// holds is another room's history. When `at` is not the message now at that clock,
 /// the answer says `reset` and starts from the first message.
 ///
+/// `last=<n>` asks for the newest `n` instead (500 at most), and with `before=<clock>`
+/// for the `n` just before that message. `earlier` is then how many came before the first
+/// one given. Without `before` the answer also carries what a page needs of the rest of the
+/// room, so it can open at the end without reading the whole room: `board`, the messages
+/// that ask for the owner, the owner's replies to them and the ones that only say they are
+/// the owner's (each with its words cut short); and `people`, who has spoken, in the order
+/// they first did.
+///
 /// `unread` is how many messages each agent the room names (and the owner) has
 /// not yet marked read, so the page can show who has mail waiting. `same` is the
 /// owner's list of earlier labels that are one agent (`earlier → now`), so the
@@ -193,8 +209,92 @@ pub(super) fn coord_room_response(mem: &MemCli, query: &str) -> Response {
         Some(Ok(clock)) => clock,
         Some(Err(_)) => return Response::bad_request("`after` must be a whole number, 0 or more"),
     };
+    let whole = |key: &str| match params.get(key).map(|text| text.parse::<u64>()) {
+        None => Ok(None),
+        Some(Ok(number)) if number > 0 => Ok(Some(number)),
+        Some(_) => Err(Response::bad_request(&format!(
+            "`{key}` must be a whole number, 1 or more"
+        ))),
+    };
+    let (last, before) = match (whole("last"), whole("before")) {
+        (Ok(last), Ok(before)) => (last, before),
+        (Err(refusal), _) | (_, Err(refusal)) => return refusal,
+    };
+    if let Some(last) = last {
+        return to_response(coord_room_end_json(mem, room, last, before));
+    }
     let held = params.get("at").filter(|cid| !cid.is_empty());
     to_response(coord_room_json(mem, room, after, held.map(String::as_str)))
+}
+
+/// The most of a message's words the board carries; the page shows fewer.
+const BOARD_CHARS: usize = 400;
+
+/// The newest `last` messages of a room, or the `last` just before the clock `before`.
+fn coord_room_end_json(
+    mem: &MemCli,
+    room: &str,
+    last: u64,
+    before: Option<u64>,
+) -> CoreResult<String> {
+    let (mut thread, unread) = mem.coord_room_status(room)?;
+    let newest = thread.last().map(|message| message.clock).unwrap_or(0);
+    let mut answer = serde_json::json!({
+        "room": room, "after": 0, "reset": false, "newest": newest, "more": false,
+        "unread": unread, "same": mem.coord_same_agents(room)?,
+    });
+    match before {
+        Some(before) => thread.retain(|message| message.clock < before),
+        None => {
+            answer["board"] = serde_json::json!(board_of(&thread));
+            answer["people"] = serde_json::json!(people_of(&thread));
+        }
+    }
+    let last = usize::try_from(last).unwrap_or(MAX_MESSAGES);
+    let earlier = thread.len().saturating_sub(last.min(MAX_MESSAGES));
+    answer["earlier"] = serde_json::json!(earlier);
+    answer["messages"] = serde_json::json!(thread.split_off(earlier));
+    Ok(answer.to_string())
+}
+
+/// What the boss board is made from, in the room's order: every message that asks for the
+/// owner, the owner's replies to those, and every message that only says it is the owner's.
+fn board_of(thread: &[CoordMessage]) -> Vec<CoordMessage> {
+    let asks: BTreeSet<&str> = thread
+        .iter()
+        .filter(|message| message.needs_owner)
+        .map(|message| message.cid.as_str())
+        .collect();
+    let replies = |message: &CoordMessage| {
+        message.from.as_deref() == Some(OWNER)
+            && message
+                .reply_to
+                .as_deref()
+                .is_some_and(|cid| asks.contains(cid))
+    };
+    let unconfirmed = |message: &CoordMessage| {
+        message.owner_sent.as_deref() == Some(concierge_core::coordination::OWNER_SENT_UNCONFIRMED)
+    };
+    thread
+        .iter()
+        .filter(|message| message.needs_owner || replies(message) || unconfirmed(message))
+        .map(|message| {
+            let mut short = message.clone();
+            short.body = message.body.chars().take(BOARD_CHARS).collect();
+            short
+        })
+        .collect()
+}
+
+/// Every label that has spoken, in the order each first did.
+fn people_of(thread: &[CoordMessage]) -> Vec<&str> {
+    let mut people: Vec<&str> = Vec::new();
+    for from in thread.iter().filter_map(|message| message.from.as_deref()) {
+        if !people.contains(&from) {
+            people.push(from);
+        }
+    }
+    people
 }
 
 fn coord_room_json(mem: &MemCli, room: &str, after: u64, held: Option<&str>) -> CoreResult<String> {
@@ -235,7 +335,8 @@ pub(super) fn owner_mail_json(mem: &MemCli) -> CoreResult<String> {
 /// `GET /api/coord/owner/inbox?room=coord/<project>`: the owner's inbox for one
 /// room: the messages addressed to the owner or to everyone, and every message
 /// of a type that asks for the owner, after the owner's reading position; oldest
-/// first, with that position. Reads only: nothing is marked read here.
+/// first, with that position. `waits` is how many there are; with `last=<n>` only the
+/// newest `n` of them are given. Reads only: nothing is marked read here.
 pub(super) fn owner_inbox_response(mem: &MemCli, query: &str) -> Response {
     let params = parse_query(query);
     let Some(room) = params.get("room").filter(|room| !room.is_empty()) else {
@@ -244,11 +345,18 @@ pub(super) fn owner_inbox_response(mem: &MemCli, query: &str) -> Response {
     if let Err(why) = check_room(room) {
         return Response::bad_request(&why);
     }
+    let last = match params.get("last").map(|text| text.parse::<usize>()) {
+        None => usize::MAX,
+        Some(Ok(last)) => last,
+        Some(Err(_)) => return Response::bad_request("`last` must be a whole number"),
+    };
     to_response(
         mem.coord_inbox(room, OWNER, None)
-            .map(|(read_through, unread)| {
+            .map(|(read_through, mut unread)| {
+                let waits = unread.len();
+                let unread = unread.split_off(waits.saturating_sub(last));
                 let trouble = mem.coord_owner_check_trouble();
-                serde_json::json!({ "room": room, "read_through": read_through, "unread": unread, "trouble": trouble })
+                serde_json::json!({ "room": room, "read_through": read_through, "unread": unread, "waits": waits, "trouble": trouble })
                     .to_string()
             }),
     )
@@ -584,6 +692,106 @@ mod tests {
             (clocks(&none), &none["newest"]),
             (vec![], &serde_json::json!(3))
         );
+    }
+
+    fn ask_owner(mem: &MemCli, body: &str) -> String {
+        let message = AgentMessage {
+            v: PAYLOAD_VERSION,
+            from: "auditor-1".to_string(),
+            to: vec![OWNER.to_string()],
+            kind: "question".to_string(),
+            reply_to: None,
+            body: body.to_string(),
+        };
+        mem.coord_send(ROOM, &message).expect("send").0
+    }
+
+    #[test]
+    fn a_room_opened_at_its_end_carries_the_whole_board_and_who_has_spoken() {
+        let (_dir, mem) = store();
+        let asked = ask_owner(&mem, &"TEST long ".repeat(100));
+        let reply = OwnerSay {
+            room: ROOM,
+            to: &["auditor-1".to_string()],
+            kind: "reply",
+            body: "TEST answer",
+            reply_to: Some(&asked),
+            draft: None,
+        };
+        let answered = mem.coord_send_as_owner(&reply, None).expect("reply").cid;
+        for n in 0..10 {
+            send(&mem, ROOM, "builder-1", &format!("TEST {n}"));
+        }
+        let (status, end) = answer(&mem, "/api/coord/room", "room=coord/test-project&last=3");
+        assert_eq!((status, clocks(&end)), (200, vec![10, 11, 12]));
+        assert_eq!((&end["earlier"], &end["newest"]), (&9.into(), &12.into()));
+        assert_eq!(end["more"], false);
+        let board = end["board"].as_array().expect("board");
+        let cids: Vec<&str> = board.iter().filter_map(|m| m["cid"].as_str()).collect();
+        assert_eq!(cids, [asked.as_str(), answered.as_str()]);
+        assert_eq!(board[0]["body"].as_str().map(str::len), Some(BOARD_CHARS));
+        assert_eq!(
+            board[1]["owner_sent"], "window",
+            "the page judges the reply by this"
+        );
+        assert_eq!(
+            end["people"],
+            serde_json::json!(["auditor-1", "owner", "builder-1"])
+        );
+        // The unread counts are the same as in a whole read.
+        let (_, all) = answer(&mem, "/api/coord/room", "room=coord/test-project");
+        assert_eq!(end["unread"], all["unread"]);
+    }
+
+    #[test]
+    fn earlier_messages_are_read_back_to_the_first_with_none_missed_or_twice() {
+        let (_dir, mem) = store();
+        for n in 1..=10 {
+            send(&mem, ROOM, "builder-1", &format!("TEST {n}"));
+        }
+        let (mut before, mut got) = (String::new(), Vec::new());
+        loop {
+            let query = format!("room=coord/test-project&last=4{before}");
+            let (_, part) = answer(&mem, "/api/coord/room", &query);
+            assert_eq!(part.get("board").is_some(), before.is_empty());
+            let these = clocks(&part);
+            before = format!("&before={}", these[0]);
+            got.splice(0..0, these);
+            if part["earlier"] == 0 {
+                break;
+            }
+        }
+        assert_eq!(got, (1..=10).collect::<Vec<u64>>());
+        let (_, none) = answer(
+            &mem,
+            "/api/coord/room",
+            "room=coord/test-project&last=4&before=1",
+        );
+        assert_eq!((clocks(&none), &none["earlier"]), (vec![], &0.into()));
+        let empty = answer(&mem, "/api/coord/room", "room=coord/nothing-here&last=4").1;
+        assert_eq!(
+            (clocks(&empty), &empty["board"]),
+            (vec![], &serde_json::json!([]))
+        );
+        for bad in ["last=0", "last=x", "last=4&before=x"] {
+            let query = format!("room=coord/test-project&{bad}");
+            assert_eq!(answer(&mem, "/api/coord/room", &query).0, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_inbox_gives_the_newest_and_says_how_many_wait() {
+        let (_dir, mem) = store();
+        for n in 1..=5 {
+            send(&mem, ROOM, "builder-1", &format!("TEST {n}"));
+        }
+        let room = "room=coord/test-project";
+        let (_, all) = answer(&mem, "/api/coord/owner/inbox", room);
+        let (_, two) = answer(&mem, "/api/coord/owner/inbox", &format!("{room}&last=2"));
+        let count = |value: &serde_json::Value| value["unread"].as_array().map(Vec::len);
+        assert_eq!((count(&all), &all["waits"]), (Some(5), &5.into()));
+        assert_eq!((count(&two), &two["waits"]), (Some(2), &5.into()));
+        assert_eq!(two["unread"][1]["clock"], 5);
     }
 
     /// Ask for what follows the last message of `held`, naming that message.
